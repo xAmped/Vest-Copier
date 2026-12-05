@@ -32,15 +32,9 @@ terms treat trade copiers like this one as independent third-party tools: you us
 investigate or reimburse problems it causes. Whether the trading or prop-trading program you use allows a trade copier
 is yours to check. Nothing in this project is financial or trading advice.
 
-## Referral code
+## My code
 
-STRATUH Copier is free, and it works the same with or without the author's code **AMPED**, which takes at least 5% off
-Vest purchases and pays the author a commission. The panel asks before using it, and asks again after updates.
-
-- **Yes:** the copier puts AMPED in Vest's code box each time you open a purchase window, in place of another code. You
-  confirm it at your next checkout and see a short note after that. A code you type or pick stays for that purchase
-  window.
-- If your Vest account has no code yet, Yes also links it to AMPED permanently. Vest doesn't let that link change.
-- **No:** the copier leaves Vest's code box alone and links nothing.
-- **Settings → Support the copier** changes this any time. Turned off, or with the copier removed, Vest goes back to your
-  account's own code the next time it loads, unless your account was linked to AMPED. Past purchases don't change.
+At Vest's checkout the copier may ask you to use the author's code **AMPED**, which gives you a discount and pays the
+author a commission. You can if you want. You don't have to, and the copier works the same either way. It never
+changes the code in Vest's box unless you click **Use** or **Always**, or pick Always or a custom code in Settings. To stop using it: **Stop always** on the
+checkout line, or **Settings → Support the copier**, where you can also set a custom code to use instead.

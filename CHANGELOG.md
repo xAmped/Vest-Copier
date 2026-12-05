@@ -2,6 +2,21 @@
 
 Newest first. To update, click **Install** on the update row that appears in the panel whenever there's a newer version.
 
+## v0.43.0
+Settings, P&L and Help open in their own window, my code is offered at checkout, and the terms say it plainly.
+
+- **Settings, Appearance, P&L, Share and Claim, and Help open in a window in the middle of the screen,** with tabs
+  between them. The order panel stays on Trade underneath, and Turn off and Flatten all stay in reach. Close it with ✕,
+  Esc or a click outside it, the chart included. On a small window it sits over the panel, with its own Flatten all.
+- **Code AMPED is now offered at checkout instead of asked once:** Use, Always, Not now or Don't show again. Nothing
+  changes unless you click. **Settings › Support the copier** (also in the Menu) changes it any time, and lets you set
+  a custom code (another affiliate's, a friend's) to use at every checkout instead.
+- **The terms are shorter and plainer.** Everyone accepts them once after this update; the top says what changed.
+- **No more flash of the old floating panel** when Vest loads: the panel waits for Vest's order card.
+- **The Menu stays open with the browser zoomed in** (it flashed shut at 115%).
+- **Menu:** P&L, Share and Claim; Support the copier. **Help** links to stratuh.com and the 5-minute video.
+- The site check covers every chart feature the copier uses, and says when Vest's order card has moved.
+
 ## v0.42.0
 The copier moves into Vest's page: a bar in Vest's header and an order panel in Vest's order card.
 

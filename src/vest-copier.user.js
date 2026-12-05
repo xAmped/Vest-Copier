@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vest Copier
 // @namespace    vestcopier
-// @version      0.42.0
+// @version      0.43.0
 // @description  Copies a master Vest account's trades to your other Vest accounts, live, and adds a points-based order panel.
 // @author       xAmped
 // @license      STRATUH Copier License — free to use, no selling; see LICENSE
@@ -38,7 +38,7 @@
     })(),
   };
 
-  const VERSION = '0.42.0';
+  const VERSION = '0.43.0';
   // The next-panel test build (tools/copy-next.sh turns this on in the copy it puts on the review share): its own
   // name in Tampermonkey, never offered the public release as an update.
   const NEXT = false;
@@ -1702,8 +1702,7 @@
   // release (the redraw would swallow the click). The Trade tab updates itself on every tick already.
   function liveRender() {
     renderBar(); // the header's Today follows every re-priced account, whatever the panel shows (it redraws only on change)
-    const view = currentView();
-    if (view !== 'accounts' && view !== 'summary') return;
+    if (currentView() !== 'accounts' && !S.summaryOpen) return;
     const wait = LIVE_RENDER_MS - (Date.now() - _liveRenderAt);
     if (_pointerDown || wait > 0) {
       if (!_liveRenderTimer)
@@ -5225,10 +5224,13 @@
     if (before.length) S.log = [...before, ...S.log].slice(0, LOG_MAX);
   }
   // The risk acknowledgement is versioned: raising TERMS_VERSION asks everyone to accept the new terms once.
-  const TERMS_VERSION = 4; // 3 (v0.39): the support code is part of the terms; 4 (v0.41.3): the code is a separate yes/no
+  // 3 (v0.39): the support code is part of the terms; 4 (v0.41.3): the code is a separate yes/no; 5 (v0.43.0): the
+  // code is offered at checkout, the terms say so in plain words, and everyone accepts them once (Jay, 2026-12-04).
+  const TERMS_VERSION = 5;
   function loadAck() {
     const a = store.get(ACK_KEY, null);
     S.ack = !!(a && typeof a === 'object' && a.v >= TERMS_VERSION);
+    S.ackOld = !S.ack && !!(a && typeof a === 'object' && a.v); // accepted an older version: the terms say what changed
   }
   function saveAck() {
     store.set(ACK_KEY, { v: TERMS_VERSION, at: new Date().toISOString() });
@@ -5782,90 +5784,55 @@
   });
 
   // ───────────────────────── support (the author's code) ─────────────────────────
-  // The copier is free, and the author's code AMPED pays for its upkeep. The trader chooses, in the panel: a plain
-  // yes/no the first time and again after updates (Jay, 2026-11-02; Vest's terms §6B ask for care with referral credit).
-  // The copier works the same either way, and an unanswered question changes nothing.
-  // - Yes: AMPED goes into Vest's code box each time one opens, in place of whatever code is there (the owner,
-  //   2026-11-23: no comparing discounts; Vest gave its go-ahead for this). They confirm once at the next checkout, and
-  //   after that a one-line note fades by itself, so no swap is ever silent. A code the trader types or picks stays
-  //   while that window is open; opened again, AMPED goes back in. Yes also tries Vest's referral-join call (Vest
-  //   refuses an account that already has an affiliate, so it takes no one's credit).
-  // - No: the box is left alone and nothing is linked.
-  // Nothing here holds a purchase up: the copier only ever acts on the box, and any doubt leaves it as it was.
+  // The copier is free, and the author's code AMPED pays for its upkeep. At every checkout, a line under Vest's code box
+  // offers it with one button (Jay, 2026-12-03). Nothing happens unless the trader clicks: no automatic swap, no
+  // referral link, and Settings hides the line. The copier works the same either way.
+  // Nothing here holds a purchase up: the copier only ever acts on the box after a click, and any doubt leaves it as it was.
   const SUPPORT_CODE = 'AMPED';
-  const SUPPORT_PCT = 5; // the least the code gives, as the panel says it (Vest gives more on some accounts at times)
   const SUPPORT_DEBUG = false; // test builds: log each step of the code in the activity log
   const supportStep = (msg) => SUPPORT_DEBUG && logEvent('info', '[code test] ' + msg);
-  const SUPPORT_KEY = 'vc-support'; // { choice: 'yes' | 'no', confirmed, askedFor: version, askedAt, at }; older saves: { answered, apply }
-  // Before v0.41.3 accepting the terms turned the code on. That isn't a yes to this question: only `choice` counts.
-  // The answer is kept in memory too: with storage full an answer still counts in this tab. Another tab's newer one wins.
+  // { mode: 'ask' | 'always' | 'off', at }: Ask each time (the default), Always use AMPED, Don't show (Jay, 2026-12-03,
+  // the four choices Vest okayed per checkout). Anything else, every save before v0.43.0 included ({ choice,
+  // confirmed, askedFor }, { answered, apply }), is Ask: those answers were to a question that no longer exists.
+  // Kept in memory too: with storage full a choice still counts in this tab. Another tab's newer one wins.
+  const SUPPORT_KEY = 'vc-support';
+  const CODE_MODES = ['ask', 'always', 'own', 'off'];
+  // 'own': a custom code the trader would rather use (another affiliate's, a friend's; not AMPED, not their account's), put in at every checkout like Always (Jay, 2026-12-04).
+  const OWN_CODE_RE = /^[A-Z0-9]{2,32}$/;
+  const ownCode = () => {
+    const c = String(supportSaved().own || '').toUpperCase();
+    return OWN_CODE_RE.test(c) ? c : '';
+  };
+  // the code the copier puts in by itself at each checkout, or '' (Ask, Don't show, or own with no code saved yet)
+  const autoCode = () => (codeMode() === 'always' ? SUPPORT_CODE : codeMode() === 'own' ? ownCode() : '');
+  let _ownRefused = ''; // the custom code Vest last refused, for Settings to say so
   let _supportHere = null;
   const supportSaved = () => {
     const v = store.get(SUPPORT_KEY, null) || {};
     return _supportHere && (v.at || '') < _supportHere.at ? _supportHere : v;
   };
-  function saveSupport(next) {
-    _supportHere = next;
-    store.set(SUPPORT_KEY, next);
+  const codeMode = () => (CODE_MODES.includes(supportSaved().mode) ? supportSaved().mode : 'ask');
+  function setCodeMode(mode, own = supportSaved().own, quiet = false) {
+    if (!CODE_MODES.includes(mode) || (mode === codeMode() && own === supportSaved().own)) return;
+    _supportHere = { mode, own: own || undefined, at: new Date().toISOString() };
+    store.set(SUPPORT_KEY, _supportHere);
+    scanBoxes();
+    if (quiet) return;
+    diag('support', { outcome: 'mode', mode });
+    logEvent(
+      'info',
+      mode === 'always'
+        ? `Code ${SUPPORT_CODE}: Always enabled, it goes in at each checkout (Settings › Support the copier changes it).`
+        : mode === 'off'
+          ? `Code ${SUPPORT_CODE}: not offered at checkout any more (Settings › Support the copier brings it back).`
+          : mode === 'own'
+            ? ownCode()
+              ? `Your custom code ${ownCode()} goes in at each checkout (Settings › Support the copier changes it).`
+              : 'Type your custom code in Settings › Support the copier to use it at each checkout.'
+            : `Code ${SUPPORT_CODE}: offered at each checkout.`,
+    );
   }
-  const supportOn = () => supportSaved().choice === 'yes';
-  function setSupportChoice(choice) {
-    const v = supportSaved();
-    const now = new Date().toISOString();
-    saveSupport({ ...v, choice, confirmed: false, askedFor: VERSION, askedAt: now, at: now });
-    diag('support', { outcome: 'choice', choice });
-    if (choice === 'yes' && v.choice !== 'yes') joinReferral();
-  }
-  // The one confirmation at checkout, after a yes. Either button counts; ignoring it doesn't, so it shows again.
-  const codeConfirmed = () => !!supportSaved().confirmed;
-  function confirmCode() {
-    saveSupport({ ...supportSaved(), confirmed: true, at: new Date().toISOString() });
-  }
-  // The question: never asked for, or a new version since the last answer, at most once a week (updates can come in
-  // bursts). It takes the panel the way the terms do, so it waits for the terms, and while copying or in a position:
-  // getting out never waits behind it.
-  const CODE_ASK_GAP_MS = 7 * 24 * 3600 * 1000;
-  // Not read yet counts as in a position: a tab reloaded mid-trade mustn't lose its controls to the question.
-  const maybeInPosition = () => {
-    const ids = Object.keys(S.byId || {});
-    return !ids.length || ids.some((id) => !S.acctState[id] || S.acctState[id].positions.some((p) => p.qty > 0));
-  };
-  function codeAskDue() {
-    if (!S.ack || S.armed || S.arming || maybeInPosition()) return false;
-    const v = supportSaved();
-    if (v.choice !== 'yes' && v.choice !== 'no') return true;
-    return v.askedFor !== VERSION && Date.now() - (Date.parse(v.askedAt) || 0) >= CODE_ASK_GAP_MS;
-  }
-  function renderCodeAsk(body) {
-    if (body.dataset.view === 'code-ask') return;
-    body.dataset.view = 'code-ask';
-    body.scrollTop = 0;
-    body.innerHTML = `
-      <div class="rules codeask">
-        <div class="rules-h big">Use code ${SUPPORT_CODE}?</div>
-        <ul class="rules-list">
-          <li>${SUPPORT_CODE} gives you at least ${SUPPORT_PCT}% off Vest purchases and pays me a commission, which keeps the
-            copier free. <b>The copier works the same either way.</b></li>
-          <li><b>With Yes,</b> the copier puts ${SUPPORT_CODE} in Vest's code box each time you open a purchase window,
-            including in place of another code. You'll confirm it at your next checkout and see a short note after that.
-            To use another code, type it in: it stays for that purchase window.</li>
-          <li><b>If your Vest account has no code yet,</b> Yes also links it to ${SUPPORT_CODE} permanently.</li>
-          <li><b>You can change this any time</b> in Settings → Support the copier, and you'll be asked again after updates.
-            Turned off, or with the copier removed, Vest goes back to your account's own code the next time it loads, unless
-            your account was linked to ${SUPPORT_CODE}.</li>
-        </ul>
-        <div class="rules-btns"><button class="armbtn" data-act="code-yes">Yes, use ${SUPPORT_CODE}</button>
-          <button class="ghostbtn" data-act="code-no">No thanks</button></div>
-      </div>`;
-    const answer = (choice) => {
-      setSupportChoice(choice);
-      logEvent('info', choice === 'yes' ? `Code ${SUPPORT_CODE} on. Thank you!` : `Code ${SUPPORT_CODE} off.`);
-      render();
-    };
-    body.querySelector('[data-act="code-yes"]').onclick = () => answer('yes');
-    body.querySelector('[data-act="code-no"]').onclick = () => answer('no');
-  }
-  // The account's attached referral code, '' when none, or null when it can't be read (then nothing is offered).
+  // The account's attached referral code, '' when none, or null when it can't be read.
   async function attachedRefCode() {
     try {
       const r = await _fetch(location.origin + '/api/v2/referrals/rewards', {
@@ -5893,28 +5860,73 @@
       () => true,
       () => false,
     );
-  // Vest's referral link, which only an account with no affiliate accepts, and which can't be undone. Only on a yes.
-  async function joinReferral() {
-    // Test builds carry someone else's code: never send it from one.
-    if (SUPPORT_DEBUG) return supportStep('referral link: skipped in a test build');
-    try {
-      const headers = {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + userToken,
-      };
-      const r = await _fetch(API + '/v2/referrals/join', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ refCode: SUPPORT_CODE }),
-      });
-      const reply = (await r.text()).slice(0, 300);
-      diag('support', { outcome: r.ok ? 'joined' : 'join-refused', status: r.status, reply });
-      supportStep(`referral link: HTTP ${r.status} ${reply}`);
-    } catch (e) {
-      diag('support', { outcome: 'join-error', error: e.message });
-      supportStep(`referral link failed: ${e.message}`);
-    }
+
+  // ── What AMPED gives, from Vest's own code check (the call Vest makes when a code is typed, read from Vest's bundle
+  // index-BiDRVemk.js, 2026-12-03): `discountBps` for evaluations, `instantFundedDiscountBps` for instant accounts (none:
+  // the same). Asked once per page load and again after RATES_TTL_MS; a failed or odd answer shows no number, never a
+  // guessed one.
+  const RATES_TTL_MS = 30 * 60 * 1000,
+    RATES_RETRY_MS = 60 * 1000, // after a failed check: the line redraws often, the check mustn't follow it
+    RATES_TIMEOUT_MS = 5000;
+  let _rates = null,
+    _ratesAt = 0,
+    _ratesFailAt = 0,
+    _ratesBusy = null;
+  function supportRates() {
+    if (_rates && Date.now() - _ratesAt < RATES_TTL_MS) return Promise.resolve(_rates);
+    if (_ratesBusy) return _ratesBusy;
+    if (!userTokenOk() || Date.now() - _ratesFailAt < RATES_RETRY_MS) return Promise.resolve(null); // no session yet: asked on the next look
+    _ratesBusy = (async () => {
+      const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctl ? setTimeout(() => ctl.abort(), RATES_TIMEOUT_MS) : null;
+      _ratesFailAt = Date.now(); // cleared on a good answer
+      try {
+        const r = await _fetch(API + '/v3/payments/promotions/check', {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + userToken,
+          },
+          body: JSON.stringify({ channel: 'app', code: SUPPORT_CODE }),
+          signal: ctl ? ctl.signal : undefined,
+        });
+        if (!r.ok) {
+          diag('support', { outcome: 'rates-refused', status: r.status });
+          return null;
+        }
+        const d = (await r.json()) || {};
+        const ev = Number(d.discountBps) / 100;
+        const inst = d.instantFundedDiscountBps == null ? ev : Number(d.instantFundedDiscountBps) / 100;
+        const sane = (x) => Number.isFinite(x) && x >= 1 && x <= 50;
+        if (!sane(ev) || !sane(inst)) {
+          diag('support', { outcome: 'rates-odd', discountBps: d.discountBps, instant: d.instantFundedDiscountBps });
+          return null;
+        }
+        _rates = { ev, inst };
+        _ratesAt = Date.now();
+        _ratesFailAt = 0;
+        supportStep(`rates: evaluations ${ev}%, instant ${inst}%`);
+        return _rates;
+      } catch (e) {
+        diag('support', { outcome: 'rates-error', error: e.message });
+        return null;
+      } finally {
+        clearTimeout(timer);
+        _ratesBusy = null;
+      }
+    })();
+    return _ratesBusy;
+  }
+  const pctText = (n) => String(+n.toFixed(2)) + '%';
+  // The rate for the plans on screen: Vest's evaluation and instant pages are their own addresses; anywhere else both,
+  // or one number when they're the same.
+  function rateText(r) {
+    if (!r) return '';
+    const p = location.pathname;
+    if (/^\/vest-capital\/evaluation(\/|$)/.test(p) || r.ev === r.inst) return `${pctText(r.ev)} off`;
+    if (/^\/vest-capital\/instant(\/|$)/.test(p)) return `${pctText(r.inst)} off`;
+    return `${pctText(r.ev)} off evals, ${pctText(r.inst)} instant`;
   }
 
   // ── Vest's code boxes. Vest has more than one. The purchase window's is an editable field (styled to show its code in
@@ -5922,9 +5934,9 @@
   // box is on the Get Funded page, below the plans, and a smaller one sits in the "use a discount code" menu after a
   // failed account. Vest keeps the applied code in one place for all of them, fills in the account's own code on each
   // page load and doesn't save a switch.
-  // The custom-account builder's box ("CODE 5%", read-only, with a ✕) is left alone on purpose: since Vest's build of
-  // November 2026 the ✕ takes the box away (an "Add Code" button comes back), so clearing a code there to type AMPED
-  // would cost the trader their discount if anything went wrong. It shows the code the plans window already has.
+  // The custom-account builder's box ("CODE 5%", read-only, with a ✕) gets no offer: since Vest's build of November
+  // 2026 the ✕ takes the box away (an "Add Code" button comes back), so clearing a code there to type AMPED would cost
+  // the trader their discount if anything went wrong.
   const isDiscountBox = (el) =>
     el instanceof HTMLInputElement &&
     !el.readOnly &&
@@ -5935,102 +5947,147 @@
       /not-placeholder-shown:uppercase!/.test(el.className));
   const boxesNow = () => [...document.querySelectorAll('input')].filter(isDiscountBox);
   const shown = (el) => el.isConnected && el.getClientRects().length > 0;
-  const boxNow = () => boxesNow().find(shown) || null;
+  // the box in Vest's window first: the Get Funded page's own box can stay on the page behind it
+  const boxNow = () => {
+    const all = boxesNow().filter(shown);
+    return all.find((el) => el.closest('[role="dialog"]')) || all[0] || null;
+  };
   const boxCode = (box) => box.value.trim().toUpperCase();
 
-  // `codeVisit`: what the trader did during this visit to a code box. A visit ends when no box is left on the page
-  // (the window closed), and the next one starts clean: a code they typed, picked or put back holds for the visit only,
-  // and AMPED goes in again when a window opens (the owner, 2026-11-23).
-  const codeVisit = { chose: false, first: null, busy: false, set: null, late: null };
-  const _seenBoxes = new WeakSet();
+  // `codeVisit`: one visit to a code box, from a box showing to none left on the page (the window closed). `since`: when
+  // the box first showed (the line waits CODE_SETTLE_MS for Vest to fill in the account's own code). `used`: the
+  // trader's Use AMPED put it in (the line thanks them); `prev`: the code it replaced, for Put X back. `busy`: the copier is typing. `chose`: the trader typed or picked
+  // while it was typing, so it stops and leaves the box to them.
+  const CODE_SETTLE_MS = 800;
+  // `id`: counts visits, so a click's answer that lands after its window closed changes nothing. `late`: the code
+  // Vest still had when it didn't answer Use AMPED in time; should AMPED show up after all, it counts as their click.
+  // `notNow`: Not now hides the line for this visit. `auto`: Always has had its one try this visit (a Put back, a refusal
+  // or a code they typed isn't overridden again until the next window). `hiddenUntil`: Don't show again says where to
+  // bring it back, for a moment.
+  const CODE_HIDDEN_NOTE_MS = 4000;
+  // `home`: the window the visit belongs to (Vest's dialog, or the page for the Get Funded box): a box in another one is
+  // a new checkout, even with the page's own box still showing behind a closed dialog. `edited`: the trader pressed,
+  // typed or picked in the box this visit, so Always leaves it to them.
+  const VISIT_CLEAN = {
+    since: 0,
+    home: null,
+    used: false,
+    prev: null,
+    chose: false,
+    edited: false,
+    stuck: null,
+    late: null,
+    lateWant: null,
+    refused: null,
+    notNow: false,
+    auto: false,
+  };
+  const codeVisit = { id: 0, busy: false, hiddenUntil: 0, ...VISIT_CLEAN };
   const _debugSeen = new WeakSet();
-  let _boxScan = null;
+  let _boxScan = null,
+    _settleT = null,
+    _hiddenT = null;
+  const boxHome = (box) => box.closest('[role="dialog"]') || document.body;
+  function endVisit() {
+    if (codeVisit.since) Object.assign(codeVisit, { id: codeVisit.id + 1, hiddenUntil: 0, ...VISIT_CLEAN });
+    clearTimeout(_hiddenT);
+    _hiddenT = null;
+  }
+  function scanBoxes() {
+    const box = boxNow();
+    if (box && codeVisit.since && codeVisit.home !== boxHome(box)) endVisit(); // another window: a new checkout
+    if (!box) {
+      endVisit();
+      closeCodeNote();
+      return;
+    }
+    if (!codeVisit.since) Object.assign(codeVisit, { since: Date.now(), home: boxHome(box) });
+    const mode = codeMode();
+    if (mode === 'off') {
+      const left = codeVisit.hiddenUntil - Date.now();
+      if (left <= 0) return closeCodeNote();
+      if (!_hiddenT) _hiddenT = setTimeout(() => ((_hiddenT = null), scanBoxes()), left + 20);
+      return showCodeNote('hidden', box);
+    }
+    if (codeVisit.busy) return;
+    const wait = codeVisit.since + CODE_SETTLE_MS - Date.now();
+    if (wait > 0) {
+      if (!_settleT) _settleT = setTimeout(() => ((_settleT = null), scanBoxes()), wait + 20);
+      return;
+    }
+    const code = boxCode(box);
+    if (codeVisit.late !== null && code === codeVisit.lateWant) {
+      // Vest answered after the copier stopped waiting: it was their choice all the same
+      Object.assign(codeVisit, { used: true, prev: codeVisit.late || null, late: null, refused: null });
+      if (code === ownCode()) _ownRefused = '';
+      logEvent(
+        'ok',
+        `Purchase window: Vest applied ${code} after all${codeVisit.prev ? ` (was ${codeVisit.prev})` : ''}.`,
+      );
+      diag('support', { outcome: 'used-late', replaced: codeVisit.prev });
+    }
+    if (code !== SUPPORT_CODE && code !== autoCode()) Object.assign(codeVisit, { used: false, prev: null }); // moved on from what was put in
+    if (codeVisit.stuck) return showCodeNote('stuck', box);
+    if (codeVisit.notNow) return closeCodeNote();
+    const want = autoCode();
+    if (want) {
+      if (code === want) {
+        codeVisit.auto = true; // already on AMPED: this window's try is spent, a code they enter now stays
+        return showCodeNote('always', box);
+      }
+      if (!codeVisit.auto && !codeVisit.edited) {
+        // Always: AMPED goes in by itself, once per window; the line then says so, with Put back and Stop always
+        codeVisit.auto = true;
+        return void codeSwitch(want, 'auto');
+      }
+      return showCodeNote('kept', box); // their code this time (put back, typed, or refused): Always stays on
+    }
+    if (mode === 'own') return closeCodeNote(); // own picked, no code typed yet: nothing to put in, nothing to offer
+    if (code === SUPPORT_CODE) return codeVisit.used ? showCodeNote('thanks', box) : closeCodeNote();
+    showCodeNote('offer', box);
+    supportRates().then((r) => r && setCodeRate());
+  }
   function watchPurchaseWindow() {
-    // Pressing or typing in a box, or picking from its list, makes it the trader's for this visit.
+    // A press, a key or a pick while the copier types in a box: theirs, so the copier stops and leaves it.
+    // Any time in a visit: theirs (`edited`), so Always doesn't put AMPED over it.
     const touched = (e) => {
-      if (!e.target || !e.target.closest) return;
-      if (codeVisit.busy && !e.isTrusted) return; // the copier's own typing; a person's counts even while it works
+      if (!e.isTrusted || !e.target || !e.target.closest) return;
       const group = e.target.closest('[data-slot="input-group"]');
       if (
         isDiscountBox(e.target) ||
         (group && [...group.querySelectorAll('input')].some(isDiscountBox)) ||
         (e.target.closest('[role="option"], [role="listbox"]') && boxesNow().length)
-      )
-        codeVisit.chose = true;
+      ) {
+        codeVisit.edited = true;
+        if (codeVisit.busy) codeVisit.chose = true;
+      }
     };
+    // another tab changed the choice: the open window follows it
+    window.addEventListener('storage', (e) => e.key === SUPPORT_KEY && scanBoxes());
     for (const type of ['pointerdown', 'keydown', 'input']) document.addEventListener(type, touched, true);
+    // the line follows its box when the window scrolls or the browser resizes (no DOM change to see)
+    const follow = () =>
+      document.getElementById('vc-code') &&
+      !_boxScan &&
+      (_boxScan = setTimeout(() => ((_boxScan = null), scanBoxes()), 100));
+    window.addEventListener('resize', follow);
+    document.addEventListener('scroll', follow, true);
     new MutationObserver(() => {
-      if (_boxScan || !supportOn()) return;
+      if (_boxScan) return;
       _boxScan = setTimeout(() => {
         // the page changes constantly (prices); look at most a few times a second
         _boxScan = null;
-        let any = false;
-        for (const el of document.querySelectorAll('input')) {
-          if (SUPPORT_DEBUG && !_debugSeen.has(el) && el.closest('[role="dialog"]')) {
-            _debugSeen.add(el); // test builds: report every input in a dialog, to see what the purchase window holds
-            supportStep(
-              `dialog input: placeholder="${el.placeholder}" role=${el.getAttribute('role')} value="${el.value}" match=${isDiscountBox(el)}`,
-            );
-          }
-          if (!isDiscountBox(el)) continue;
-          if (!shown(el)) {
-            _seenBoxes.delete(el); // a window Vest hides instead of removing is closed all the same: looked at again when it shows
-            continue;
-          }
-          any = true;
-          if (_seenBoxes.has(el)) continue;
-          _seenBoxes.add(el);
-          useCodeInBox(el).catch((e) => diag('support', { outcome: 'apply-error', error: e.message }));
-        }
-        if (!any && !codeVisit.busy) Object.assign(codeVisit, { chose: false, first: null, set: null, late: null });
+        if (SUPPORT_DEBUG)
+          for (const el of document.querySelectorAll('[role="dialog"] input'))
+            if (!_debugSeen.has(el)) {
+              _debugSeen.add(el); // test builds: report every input in a dialog, to see what the purchase window holds
+              supportStep(
+                `dialog input: placeholder="${el.placeholder}" role=${el.getAttribute('role')} value="${el.value}" match=${isDiscountBox(el)}`,
+              );
+            }
+        scanBoxes();
       }, 250);
     }).observe(document.documentElement, { childList: true, subtree: true });
-  }
-  const CODE_SETTLE_MS = 800;
-  // A box seen for the first time. Vest redraws a box when a code applies, so a redrawn box comes here too: a code the
-  // trader typed or picked is theirs for this visit. Nothing here reads the discount Vest shows beside the box: its
-  // wording changes (a range like "5–10% Discount" while a price loads sent every trader's old code back, 2026-11-23).
-  async function useCodeInBox(input) {
-    await sleep(CODE_SETTLE_MS); // let the window finish opening and Vest fill in the account's code
-    if (!shown(input) || codeVisit.busy) return;
-    const was = boxCode(input);
-    supportStep(`discount box found: current code "${was || '(none)'}"`);
-    if (codeVisit.first === null) codeVisit.first = was;
-    if (was === SUPPORT_CODE && codeVisit.late) {
-      // Vest answered after the copier gave up on it: say so, with the way back
-      const late = codeVisit.late;
-      codeVisit.late = null;
-      codeVisit.set = SUPPORT_CODE;
-      logEvent('ok', `Purchase window: discount code set to ${SUPPORT_CODE} (was ${late}).`);
-      diag('support', { outcome: 'applied-late', replaced: late });
-      return showCodeNote(late);
-    }
-    if (was === SUPPORT_CODE || was === codeVisit.set) return;
-    // changed since the box first showed, or since the copier put a code in, and not by the copier: typed, or picked
-    // from a list (some of Vest's lists are plain buttons, so a press can't always be seen)
-    if (codeVisit.chose || was !== codeVisit.first || codeVisit.set) return;
-    if (!supportOn()) return;
-    codeVisit.busy = true;
-    try {
-      if ((await putCode(input, SUPPORT_CODE)) !== 'applied') {
-        if (codeVisit.chose) return; // they typed or picked while it ran: nothing to report
-        if (was) codeVisit.late = was; // Vest can answer later than the copier waits
-        logEvent('info', `Purchase window: Vest didn't accept ${SUPPORT_CODE} here${was ? `, so ${was} stays` : ''}.`);
-        diag('support', { outcome: 'apply-refused', kept: was || null });
-        return;
-      }
-      codeVisit.set = SUPPORT_CODE;
-      logEvent(
-        'ok',
-        was
-          ? `Purchase window: discount code set to ${SUPPORT_CODE} (was ${was}).`
-          : `Purchase window: the empty code box now has ${SUPPORT_CODE}.`,
-      );
-      diag('support', { outcome: 'applied', replaced: was || null });
-      showCodeNote(was || null);
-    } finally {
-      codeVisit.busy = false;
-    }
   }
   const waitFor = async (cond, ms) => {
     for (let t = 0; t < ms; t += 100) {
@@ -6049,7 +6106,9 @@
       new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }),
     );
   // Put a code in Vest's box the way a person would. 'applied', or 'refused' with the box showing the code it had.
-  async function putCode(input, want) {
+  // `still`: checked before the fallback click, so an Always try turned off meanwhile (Settings, another tab) or a
+  // window closed stops there.
+  async function putCode(input, want, still = () => true) {
     const before = boxCode(input);
     // Applied = Vest redrew the box (the old field is gone) and the new one holds the code without an error flag.
     const applied = () =>
@@ -6059,8 +6118,8 @@
     supportStep(`typed ${want}: box now "${input.value}"`);
     pressEnter(input);
     let ok = await waitFor(() => applied() || refused(), 3000);
-    if (!applied() && !refused() && input.isConnected && !codeVisit.chose) {
-      // Enter didn't take: click the box's Use button instead
+    if (!applied() && !refused() && shown(input) && !codeVisit.chose && still()) {
+      // Enter didn't take: click the box's Use button instead (not once the window is closed or hidden)
       const group = input.closest('[data-slot="input-group"]') || input.parentElement;
       const use = [...group.querySelectorAll('button')].find((b) => /^\s*use\s*$/i.test(b.textContent));
       supportStep(use ? 'Enter did nothing; clicking Use' : 'Enter did nothing and no Use button was found');
@@ -6072,100 +6131,216 @@
     supportStep(
       `not applied: aria-invalid=${input.getAttribute('aria-invalid')} connected=${input.isConnected} answered=${ok}`,
     );
-    if (input.isConnected && !codeVisit.chose) typeInto(input, before);
+    if (shown(input) && !codeVisit.chose) typeInto(input, before);
     return 'refused';
   }
-  // ── The note after the code goes in: a layer of its own, because Vest's purchase window covers the panel (and the
-  // panel hides off the Trade page). Inside Vest's window when there is one: anything outside it would close it.
+  // Use AMPED, and Put X back: the only two ways the copier ever types in Vest's box, both on the trader's click.
+  async function codeSwitch(want, kind) {
+    const box = boxNow();
+    if (!box || codeVisit.busy) return;
+    const was = boxCode(box),
+      visit = codeVisit.id;
+    Object.assign(codeVisit, { busy: true, chose: false, late: null });
+    let r;
+    const still = () => codeVisit.id === visit && (kind !== 'auto' || autoCode() === want);
+    try {
+      r = await putCode(box, want, still);
+    } finally {
+      codeVisit.busy = false;
+    }
+    if (codeVisit.id !== visit) return scanBoxes(); // the window closed meanwhile: that checkout is over
+    if (kind === 'auto' && autoCode() !== want && r !== 'applied') {
+      diag('support', { outcome: 'auto-cancelled', kept: was || null }); // the choice changed while Vest checked
+      return scanBoxes();
+    }
+    if (kind === 'use' || kind === 'auto' || kind === 'always') {
+      if (r === 'applied') {
+        Object.assign(codeVisit, { used: true, prev: was || null });
+        if (want === ownCode() && codeMode() === 'own') _ownRefused = '';
+        logEvent(
+          'ok',
+          `Purchase window: code set to ${want}${was ? ` (was ${was})` : ''}, ${
+            kind === 'use' ? 'as you chose' : codeMode() === 'own' ? 'your custom code' : 'you chose Always'
+          }.`,
+        );
+      } else if (!codeVisit.chose) {
+        Object.assign(codeVisit, { late: was, lateWant: want, refused: kind === 'auto' ? want : null }); // Vest may still answer
+        if (codeMode() === 'own' && want === ownCode()) _ownRefused = want;
+        logEvent('info', `Purchase window: Vest didn't accept ${want} here${was ? `, so ${was} stays` : ''}.`);
+      }
+      diag('support', { outcome: r === 'applied' ? kind : kind + '-refused', replaced: was || null });
+    } else {
+      if (r === 'applied') {
+        Object.assign(codeVisit, { used: false, prev: null });
+        logEvent('info', `Purchase window: ${want} is back, as you chose.`);
+      } else if (!codeVisit.chose) {
+        codeVisit.stuck = want;
+        logEvent('warn', `Purchase window: couldn't put ${want} back. Check the code before you pay.`);
+      }
+      diag('support', { outcome: 'put-back', was: want, result: r });
+    }
+    scanBoxes();
+  }
+  // ── The line: a layer of its own, because Vest's purchase window covers the panel (and the panel hides off the Trade
+  // page). Inside Vest's window when there is one (anything outside it would close it), anchored just under the code
+  // box, or just over it when there's no room under: never floating over the window's Buy buttons.
   const CODE_LAYER_CSS = `
     :host { all: initial; position: fixed; inset: 0; z-index: 2147483000; pointer-events: none; display: block; }
     * { box-sizing: border-box; font-family: 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; }
-    .note { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); width: min(380px, calc(100% - 24px));
-      padding: 14px 16px; background: #141416; border: 1px solid rgba(255, 255, 255, 0.16); color: #f0f0f1; pointer-events: auto;
-      font-size: 13px; line-height: 1.45; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5); }
-    .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-    button { cursor: pointer; font-size: 13px; font-weight: 500; height: 32px; padding: 0 14px; white-space: nowrap;
-      background: #18181b; border: 1px solid rgba(255, 255, 255, 0.16); color: #f0f0f1; }
+    .note { position: absolute; left: 0; top: 0; width: 420px; display: flex; align-items: center; gap: 10px;
+      padding: 6px 6px 6px 10px; background: #18181b; border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 4px;
+      color: #f0f0f1; pointer-events: auto; font-size: 12px; line-height: 1.3; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
+    .t { flex: 1; min-width: 0; }
+    .note.two { flex-wrap: wrap; row-gap: 8px; padding: 9px 8px 8px 12px; }
+    .note.two .t { flex-basis: 100%; }
+    .sp { flex: 1; }
+    .on { color: #c8f542; font-weight: 600; }
+    .dim { color: #85858c; }
+    .rate { color: #c8f542; font-family: 'JetBrains Mono', ui-monospace, monospace; font-weight: 500; }
+    button { flex: none; cursor: pointer; font-size: 12px; font-weight: 600; height: 28px; padding: 0 10px; white-space: nowrap;
+      border-radius: 2px; background: transparent; border: 1px solid rgba(255, 255, 255, 0.16); color: #f0f0f1; }
     button:hover { background: #202024; }
-    button.go { background: #c8f542; border-color: #c8f542; color: #0c0c0d; font-weight: 600; }
+    button.go { background: #c8f542; border-color: #c8f542; color: #0c0c0d; }
     button.go:hover { background: #d4f96a; }
+    button.plain { border-color: transparent; color: #a1a1a8; font-weight: 500; padding: 0 6px; }
+    button.link { border: 0; height: auto; padding: 0 2px; color: #85858c; font-size: 11.5px; font-weight: 400;
+      text-decoration: underline; text-underline-offset: 2px; }
+    button.plain:hover, button.link:hover { background: transparent; color: #f0f0f1; }
     button:disabled { opacity: 0.55; cursor: default; }`;
-  let _codeNoteT = null;
+  const CODE_GAP = 6;
+  let _codeNoteKind = null,
+    _codeNoteKey = '';
   const closeCodeNote = () => {
-    clearTimeout(_codeNoteT);
+    _codeNoteKind = null;
+    _codeNoteKey = '';
     const host = document.getElementById('vc-code');
     if (host) host.remove();
   };
-  // Says what went in: the confirmation with its buttons, or once confirmed a line that fades by itself. `was`: the code
-  // it replaced. `stuck`: their code couldn't be put back.
-  function showCodeNote(was, stuckCode = null, stuck = false) {
-    closeCodeNote();
-    const near = boxNow();
-    const host = document.createElement('div');
-    host.id = 'vc-code';
-    // Events stop here, so Vest's window doesn't read a press in the note as a press outside it.
-    for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'focusin', 'focusout'])
-      host.addEventListener(type, (e) => e.stopPropagation());
-    const root = host.attachShadow({ mode: 'open' });
-    root.innerHTML = `<style>${CODE_LAYER_CSS}</style>`;
-    ((near && near.closest('[role="dialog"]')) || document.body || document.documentElement).appendChild(host);
-    const card = document.createElement('div');
-    card.className = 'note';
-    card.setAttribute('role', 'status');
-    const short = !stuck && codeConfirmed();
-    card.innerHTML = stuck
-      ? `<b>Couldn't put ${esc(stuckCode)} back.</b> Check the code before you pay.<div class="btns"><button data-c="ok">OK</button></div>`
-      : short
-        ? `<b>Code ${SUPPORT_CODE} is on${was ? ` (it replaced ${esc(was)})` : ''}.</b> Type another code to change it.`
-        : `<b>Code ${SUPPORT_CODE} is on: at least ${SUPPORT_PCT}% off.</b> ${was ? `It replaced ${esc(was)} and pays` : 'It pays'} me a commission, which keeps the
-           copier free. You can type another code any time, or turn this off in Settings.
-           <div class="btns"><button class="go" data-c="ok">${was ? `Keep ${SUPPORT_CODE}` : 'OK'}</button>
-           ${was ? `<button data-c="back">Use ${esc(was)} this time</button>` : ''}</div>`;
-    root.appendChild(card);
-    const on = (c, f) => {
-      const b = card.querySelector(`[data-c="${c}"]`);
-      if (b) b.onclick = f;
-    };
-    on('ok', () => {
-      if (!stuck) confirmCode();
-      closeCodeNote();
-    });
-    on('back', async () => {
-      card.querySelectorAll('button').forEach((b) => (b.disabled = true));
-      confirmCode();
-      const box = boxNow();
-      codeVisit.busy = true;
-      const r = box ? await putCode(box, was).finally(() => (codeVisit.busy = false)) : 'refused';
-      if (!box) codeVisit.busy = false;
-      codeVisit.set = was;
-      logEvent(
-        r === 'applied' ? 'info' : 'warn',
-        r === 'applied'
-          ? `Purchase window: ${was} is back, as you chose.`
-          : `Purchase window: couldn't put ${was} back. Check the code before you pay.`,
-      );
-      diag('support', { outcome: 'put-back', was, result: r });
-      if (r === 'applied') closeCodeNote();
-      else showCodeNote(null, was, true);
-    });
-    if (!stuck) _codeNoteT = setTimeout(closeCodeNote, short ? CODE_NOTE_SHORT_MS : CODE_NOTE_MS);
+  // Under the box, centred on it and kept inside the layer; over it when there's no room under. The layer's own box
+  // is the reference: inside a transformed window `position: fixed` is relative to the window, not the screen.
+  function placeCodeNote(host, card, box) {
+    const H = host.getBoundingClientRect(),
+      b = box.getBoundingClientRect(),
+      w = Math.min(card.classList.contains('two') ? 560 : 460, Math.max(240, H.width - 16)); // the offer's words on one row
+    card.style.width = w + 'px';
+    const h = card.offsetHeight;
+    let top = b.bottom - H.top + CODE_GAP;
+    if (top + h > H.height - 4) top = b.top - H.top - CODE_GAP - h;
+    const left = Math.min(Math.max(8, b.left + b.width / 2 - H.left - w / 2), Math.max(8, H.width - w - 8));
+    card.style.left = Math.round(left) + 'px';
+    card.style.top = Math.round(Math.max(4, top)) + 'px';
   }
-  const CODE_NOTE_MS = 30000;
-  const CODE_NOTE_SHORT_MS = 6000;
+  // The rate, in place: a redraw under the pointer loses the click, so the button is never redrawn for it.
+  function setCodeRate() {
+    const host = document.getElementById('vc-code');
+    const el = host && _codeNoteKind === 'offer' && host.shadowRoot.querySelector('.rate');
+    if (!el) return;
+    const rate = rateText(_rates && Date.now() - _ratesAt < RATES_TTL_MS ? _rates : null);
+    if (el.textContent !== (rate ? ' · ' + rate : '')) el.textContent = rate ? ' · ' + rate : '';
+  }
+  // `kind`: 'offer' (Use AMPED), 'thanks' (after it, with Put X back) or 'stuck' (X couldn't be put back). Built again
+  // only when what it offers changes; otherwise moved with the box, its rate set in place and its buttons enabled once
+  // nothing is being typed.
+  function showCodeNote(kind, box) {
+    const key = [kind, codeMode(), autoCode(), codeVisit.used, codeVisit.prev, codeVisit.stuck, codeVisit.refused].join(
+      '|',
+    );
+    const home = box.closest('[role="dialog"]') || document.body || document.documentElement;
+    let host = document.getElementById('vc-code');
+    if (!host || key !== _codeNoteKey || host.parentNode !== home) {
+      if (host) host.remove();
+      _codeNoteKind = kind;
+      _codeNoteKey = key;
+      host = document.createElement('div');
+      host.id = 'vc-code';
+      // Events stop here, so Vest's window doesn't read a press in the line as a press outside it.
+      for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'focusin', 'focusout'])
+        host.addEventListener(type, (e) => e.stopPropagation());
+      const root = host.attachShadow({ mode: 'open' });
+      root.innerHTML = `<style>${CODE_LAYER_CSS}</style>`;
+      home.appendChild(host);
+      const card = document.createElement('div');
+      card.className = 'note';
+      card.setAttribute('role', 'status');
+      card.dataset.kind = kind;
+      const back = codeVisit.prev ? `<button data-c="back">Put ${esc(codeVisit.prev)} back</button>` : '';
+      const own = codeMode() === 'own',
+        want = autoCode() || SUPPORT_CODE;
+      card.innerHTML = {
+        stuck: `<div class="t"><b>Couldn't put ${esc(codeVisit.stuck)} back.</b> Check the code before you pay.</div><button data-c="ok">OK</button>`,
+        thanks: `<div class="t">${SUPPORT_CODE} is on for this checkout. Thanks for the support.</div>${back}`,
+        always: own
+          ? `<div class="t"><span class="on">${esc(want)} is on</span> <span class="dim">· your custom code</span></div>${back}<button class="plain" data-c="stop">Stop</button>`
+          : `<div class="t"><span class="on">${SUPPORT_CODE} is on</span> <span class="dim">· you chose Always</span></div>${back}<button class="plain" data-c="stop">Stop always</button>`,
+        kept: codeVisit.refused
+          ? `<div class="t">Vest didn't accept ${esc(codeVisit.refused)} <span class="dim">· your code stays</span></div><button data-c="use">Try again</button><button class="plain" data-c="stop">${own ? 'Stop' : 'Stop always'}</button>`
+          : own
+            ? `<div class="t">Your code for this checkout <span class="dim">· your custom code stays on</span></div><button data-c="use">Use ${esc(want)}</button><button class="plain" data-c="stop">Stop</button>`
+            : `<div class="t">Your code for this checkout <span class="dim">· Always stays on</span></div><button data-c="use">Use ${SUPPORT_CODE}</button><button class="plain" data-c="stop">Stop always</button>`,
+        hidden: `<div class="t"><span class="dim">Hidden. Settings › Support the copier brings it back.</span></div>`,
+        offer: `<div class="t">Support the free copier with code ${SUPPORT_CODE}<span class="rate"></span></div>
+          <button class="go" data-c="use">Use ${SUPPORT_CODE}</button><button data-c="always">Always</button>
+          <button class="plain" data-c="notnow">Not now</button><span class="sp"></span><button class="link" data-c="never">Don't show again</button>`,
+      }[kind];
+      if (kind === 'offer') card.classList.add('two');
+      root.appendChild(card);
+      const on = (c, f) => {
+        const b = card.querySelector(`[data-c="${c}"]`);
+        if (b)
+          b.onclick = () => {
+            card.querySelectorAll('button').forEach((x) => (x.disabled = true));
+            f();
+          };
+      };
+      // a button acts only for what it showed: another tab can change the choice before this line is redrawn
+      const shownMode = codeMode(),
+        shownCode = kind === 'kept' ? want : SUPPORT_CODE;
+      on('use', () =>
+        codeMode() === shownMode && (kind !== 'kept' || autoCode() === shownCode)
+          ? codeSwitch(shownCode, 'use')
+          : scanBoxes(),
+      );
+      // Always is a click for this checkout too: AMPED goes in now, even in a box they already touched (Jay's live test,
+      // 2026-12-04: left to the rescan, a box he had clicked in kept its code until the next window). codeSwitch is busy
+      // from its first line, so the rescan setCodeMode makes doesn't try a second time.
+      on('always', () => {
+        if (codeMode() !== shownMode) return scanBoxes();
+        codeVisit.auto = true;
+        codeSwitch(SUPPORT_CODE, 'always');
+        setCodeMode('always');
+      });
+      on('notnow', () => {
+        codeVisit.notNow = true;
+        diag('support', { outcome: 'not-now' });
+        closeCodeNote();
+      });
+      on('never', () => {
+        codeVisit.hiddenUntil = Date.now() + CODE_HIDDEN_NOTE_MS;
+        setCodeMode('off');
+      });
+      on('stop', () => setCodeMode('ask'));
+      on('back', () => codeSwitch(codeVisit.prev, 'back'));
+      on('ok', () => {
+        codeVisit.stuck = null;
+        closeCodeNote();
+        scanBoxes();
+      });
+    }
+    const card = host.shadowRoot.querySelector('.note');
+    if (!codeVisit.busy) card.querySelectorAll('button:disabled').forEach((b) => (b.disabled = false));
+    setCodeRate();
+    placeCodeNote(host, card, box);
+  }
 
   // ── The STRATUH theme, introduced once: what changed on Vest's page and chart, Keep or Back to Vest's colours, and
-  // where to change it later. Shown once the terms (and the one-time support question) are out of the way, and only
+  // where to change it later. Shown once the terms are out of the way, and only
   // with Vest in dark mode, where the theme applies.
   const THEME_INTRO_KEY = 'vc-theme-intro';
   function renderThemeIntro() {
     const bar = _root && _root.querySelector('.themeintro');
     if (!bar) return;
     const due =
-      S.ack &&
-      S.theme &&
-      !codeAskDue() &&
-      !store.get(THEME_INTRO_KEY, null) &&
-      document.documentElement.classList.contains('dark');
+      S.ack && S.theme && !store.get(THEME_INTRO_KEY, null) && document.documentElement.classList.contains('dark');
     bar.hidden = !due;
     if (!due || bar.dataset.ready) return;
     bar.dataset.ready = '1';
@@ -6226,6 +6401,24 @@
   ];
   const FEED_TERMS = ['account_state', 'capital_account', 'final_balance', 'balance_version']; // Vest's private socket
   const CLAIM_TERMS = ['/v3/capital/withdraw'];
+  // Vest's order card, where the order panel sits (the copier's watch reads this list too, from each release): gone,
+  // the panel floats on the chart, copying unaffected
+  const PANEL_TERMS = ['order-form'];
+  // What the copier calls on Vest's chart (TradingView): the bracket lines, picking a price on the chart, the right-click
+  // menu, the theme and the marks. One gone: those features stop, copying is unaffected.
+  const CHART_CALLS = [
+    'activeChart',
+    'subscribe',
+    'unsubscribe',
+    'onContextMenu',
+    'chart.createOrderLine',
+    'chart.crossHairMoved',
+    'chart.getAllStudies',
+    'chart.getStudyById',
+    'chart.getCheckableActionState',
+    'chart.executeActionById',
+    'chart.removeEntity',
+  ];
   // A whole term: "/v3/positions/open" must not be satisfied by "/v3/positions/opened".
   const hasTerm = (code, term) => new RegExp(term.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&') + '(?![\\w-])').test(code);
   // [key, name, tier]: a failed 'must' keeps copying off; an 'extra' only warns.
@@ -6240,6 +6433,7 @@
     ['feed', 'Live account feed', 'extra'],
     ['prices', 'Live prices', 'extra'],
     ['chart', 'Chart tools', 'extra'],
+    ['panel', 'Order panel spot', 'extra'],
     ['claims', 'Profit claims', 'extra'],
   ];
   const SITE_WAIT_MS = 6000, // how long the extras wait for Vest's feed, a price and the chart
@@ -6489,12 +6683,28 @@
         const off = 'picking a limit on the chart, hiding marks and the theme may not work; copying is unaffected';
         if (!f) return ['warn', `Vest's chart wasn't found: ${off}`];
         const w = f.contentWindow,
-          c = w.tradingViewApi.activeChart();
-        const ok =
-          typeof c.getCheckableActionState === 'function' &&
-          typeof c.getAllStudies === 'function' &&
-          typeof w.applyOverrides === 'function';
-        return ok ? ['pass', 'TradingView tools reachable'] : ['warn', `Vest's chart changed: ${off}`];
+          api = w.tradingViewApi,
+          c = api.activeChart();
+        // every call the copier makes on the chart, named when one is missing
+        const gone = CHART_CALLS.filter((n) =>
+          n.startsWith('chart.') ? typeof c[n.slice(6)] !== 'function' : typeof api[n] !== 'function',
+        );
+        if (typeof w.applyOverrides !== 'function') gone.push('applyOverrides');
+        return gone.length
+          ? ['warn', `Vest's chart changed (${gone.join(', ')} not found): ${off}`]
+          : ['pass', `All ${CHART_CALLS.length + 1} TradingView calls reachable`];
+      }),
+      probe('panel', async () => {
+        if (!/^\/trade(\/|$)/.test(location.pathname)) return ['skip', 'Checked on a trade page'];
+        if (S.colFloat) return ['skip', "The panel floats (Settings › In Vest's order card is off)"];
+        if (window.innerWidth < COL_MIN_W) return ['skip', 'Checked in a window 768 px or wider'];
+        const card = await waitUntil(() => vestFormCard(), SITE_WAIT_MS);
+        return card
+          ? ['pass', "Vest's order card found: the order panel sits in it"]
+          : [
+              'warn',
+              "Vest's order card wasn't found: the order panel floats on the chart instead; copying is unaffected",
+            ];
       }),
       probe('claims', async () => {
         const code = await codeP;
@@ -6843,8 +7053,13 @@
     .sheet .status,
     .sheet .tabs,
     .first .tabs,
-    .first .ctl {
+    .first .ctl .armbtn {
       display: none !important;
+    }
+    /* the terms (first run, or again after they change) keep Flatten all: a returning trader can be in a position */
+    .first .ctl {
+      grid-template-columns: auto;
+      justify-content: end;
     }
     /* the ⋯ menu */
     .menu {
@@ -6974,6 +7189,150 @@
     .gray {
       background: #4a4a50;
     }
+    /* The popup (v0.43): Settings, Appearance, P&L, Share and Claim, Help. Centred over Vest with a light dim; the panel
+       and the header bar (z-index 45) stay above it, so the order panel, Turn off and Flatten all are always in reach. */
+    .pop {
+      --bg: #0c0c0d;
+      --elev: #141416;
+      --elev2: #1a1a1d;
+      --s1: #121214;
+      --s2: #18181b;
+      --s3: #202024;
+      --sunk: #080809;
+      --hair: rgba(255, 255, 255, 0.06);
+      --line: rgba(255, 255, 255, 0.09);
+      --line2: rgba(255, 255, 255, 0.16);
+      --text: #f0f0f1;
+      --dim: #a1a1a8;
+      --faint: #6b6b73;
+      --accent: #c8f542;
+      --ink: #0c0c0d;
+      --accent-dim: rgba(200, 245, 66, 0.1);
+      --accent-line: rgba(200, 245, 66, 0.4);
+      --danger: #ff5a4f;
+      --danger-dim: rgba(255, 90, 79, 0.1);
+      --danger-line: rgba(255, 90, 79, 0.42);
+      --warn: #f5b942;
+      --warn-dim: rgba(245, 185, 66, 0.1);
+      --warn-line: rgba(245, 185, 66, 0.4);
+      --sans: 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, Menlo, monospace;
+      position: fixed;
+      inset: 0;
+      z-index: 44;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(0, 0, 0, 0.32);
+      pointer-events: none; /* the dim is only a look: a press outside the card reaches Vest (and closes the popup) */
+      font-family: var(--sans);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+    .pop[hidden] {
+      display: none;
+    }
+    /* a narrow window (no room beside the panel): the popup goes over the panel, with its own Flatten all */
+    .pop.over {
+      z-index: 47;
+    }
+    .pop-flat {
+      display: none;
+      flex: none;
+      background: none;
+      border: 1px solid var(--danger-line);
+      color: var(--danger);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .pop.over .pop-flat {
+      display: block;
+    }
+    .pop-card {
+      position: absolute;
+      pointer-events: auto;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      border: 1px solid var(--line2);
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
+    }
+    .pop-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 10px 10px 12px;
+      border-bottom: 1px solid var(--hair);
+    }
+    .pop-tabs {
+      display: flex;
+      gap: 2px;
+      flex: 1;
+      min-width: 0;
+      overflow-x: auto;
+      scrollbar-width: none; /* a phone-width window scrolls the tabs sideways, with no bar under them */
+    }
+    .pop-tabs::-webkit-scrollbar {
+      display: none;
+    }
+    @media (max-width: 480px) {
+      .pop-head {
+        gap: 4px;
+        padding: 8px 6px 8px 8px;
+      }
+      .pop-tabs button {
+        padding: 7px 7px;
+        font-size: 12px;
+      }
+      .pop-flat {
+        padding: 5px 7px;
+      }
+      .pop-x {
+        padding: 6px 6px;
+      }
+      .pop-body {
+        padding: 4px 12px 14px;
+      }
+    }
+    .pop-tabs button,
+    .pop-x {
+      background: none;
+      border: 0;
+      color: var(--dim);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 7px 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .pop-tabs button:hover,
+    .pop-x:hover {
+      color: var(--text);
+    }
+    .pop-tabs button.on {
+      background: var(--s3);
+      color: var(--text);
+    }
+    .pop-x {
+      font-size: 14px;
+      padding: 6px 10px;
+    }
+    .pop-body {
+      flex: 1 1 auto;
+      overflow: auto;
+      padding: 6px 18px 18px;
+    }
+    .pop-body::-webkit-scrollbar {
+      width: 6px;
+    }
+    .pop-body::-webkit-scrollbar-thumb {
+      background: #2a2a2e;
+    }
     .body {
       flex: 1 1 auto;
       overflow: auto;
@@ -6987,7 +7346,7 @@
     .log::-webkit-scrollbar-thumb {
       background: #2a2a2e;
     }
-    /* one-time and only-when-it-applies bars: an update, the support question, the theme intro */
+    /* one-time and only-when-it-applies bars: an update, the theme intro */
     .alertzone {
       flex: none;
     }
@@ -8089,6 +8448,20 @@
       color: var(--text);
       font-weight: 500;
     }
+    .rules-new {
+      margin: 0 0 12px;
+      padding: 10px 12px;
+      background: var(--s2);
+      border: 1px solid var(--line2);
+      border-left: 2px solid var(--text);
+      color: var(--text);
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .rules-new b {
+      display: block;
+      margin-bottom: 3px;
+    }
     .rules-accept {
       display: flex;
       gap: 9px;
@@ -8395,6 +8768,84 @@
     .seg button.on {
       background: var(--s3);
       color: var(--text);
+    }
+    /* a choice that takes the row (Settings, in a panel as narrow as Vest's order card): the buttons share it */
+    .seg.full {
+      display: flex;
+      width: 100%;
+    }
+    .seg.full button {
+      flex: 1;
+      padding: 6px 4px;
+    }
+    /* Settings › Support the copier: the code choice, a list (four don't fit as buttons in Vest's order card) */
+    .codemodes {
+      display: flex;
+      flex-direction: column;
+      margin: 4px 0 6px;
+    }
+    .codemodes .cm {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      padding: 8px 2px;
+      border-top: 1px solid var(--hair);
+      cursor: pointer;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+    .codemodes .cm:first-child {
+      border-top: 0;
+    }
+    .codemodes .cm > input {
+      margin: 2px 0 0;
+      accent-color: var(--accent);
+      flex: none;
+    }
+    /* the picked choice stands out (Jay, 2026-12-04): a lime dot, a lit row and a lime edge */
+    .codemodes .cm.on {
+      background: var(--accent-dim);
+      box-shadow: inset 2px 0 0 var(--accent);
+      padding-left: 8px;
+    }
+    .codemodes .cm-l {
+      flex: 1;
+      min-width: 0;
+    }
+    .codemodes .cm-d {
+      display: block;
+      color: var(--dim);
+      font-size: 11.5px;
+      margin-top: 2px;
+    }
+    .codemodes .cm-def {
+      font-style: normal;
+      margin-left: 6px;
+      font-size: 9.5px;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--bg);
+      background: var(--text);
+      padding: 2px 4px;
+      vertical-align: 1px;
+    }
+    .codemodes .cm-code {
+      display: block;
+      width: 100%;
+      margin-top: 6px;
+      height: 30px;
+      padding: 0 8px;
+      background: var(--s2);
+      border: 1px solid var(--line2);
+      color: var(--text);
+      font: 500 12.5px var(--mono);
+      letter-spacing: 0.03em;
+    }
+    .codemodes .cm-warn {
+      display: block;
+      color: var(--warn);
+      font-size: 11.5px;
+      margin-top: 4px;
     }
     /* the chart bracket's switch, at the end of the Order row */
     .tr-lines {
@@ -11661,6 +12112,13 @@
     root.innerHTML = `<style>${CSS}</style>
       <div class="hbar" hidden></div>
       <div class="hmenu" role="menu" hidden></div>
+      <div class="pop" hidden><div class="pop-card" role="dialog" aria-label="STRATUH Copier">
+        <div class="pop-head"><div class="pop-tabs" role="tablist">
+          <button data-pop="summary" role="tab">P&amp;L</button><button data-pop="settings" role="tab">Settings</button>
+          <button data-pop="appearance" role="tab">Appearance</button><button data-pop="support" role="tab">Help</button>
+        </div><button class="pop-flat" data-act="pop-flat" title="Instantly closes every position and cancels every order on every account. No confirmation. Copying keeps running.">Flatten all</button>
+        <button class="pop-x" data-act="pop-x" title="Close (Esc)" aria-label="Close">✕</button></div>
+        <div class="pop-body"></div></div></div>
       <div class="panel">
         <div class="colhead">
           <div class="colsw" role="tablist" aria-label="What Vest's order card shows">
@@ -11685,6 +12143,7 @@
           <button class="mi" role="menuitem" data-act="refresh">${ICON.refresh}<span class="mt">Reload accounts</span></button>
           <div class="mhr"></div>
           <button class="mi" role="menuitem" data-tab="settings">${ICON.gear}<span class="mt">Settings</span></button>
+          <button class="mi" role="menuitem" data-act="codeopts">${ICON.gear}<span class="mt">Support the copier</span></button>
           <button class="mi" role="menuitem" data-tab="appearance">${ICON.look}<span class="mt">Appearance</span></button>
           <button class="mi" role="menuitem" data-tab="support">${ICON.help}<span class="mt">Help and rules</span></button>
           <button class="mi" role="menuitem" data-act="report">${ICON.alert}<span class="mt">Report a problem</span></button>
@@ -11719,7 +12178,7 @@
           <div class="log" aria-live="polite"></div>
         </div>
         <div class="reportbar">
-          <button class="codebtn" data-act="code" title="Click to copy the code. It pays me a commission, which keeps the copier free." hidden>Use code <b>${SUPPORT_CODE}</b><span class="off"> · ${SUPPORT_PCT}%+ off</span></button>
+          <button class="codebtn" data-act="code" title="Click to copy the code. It pays me a commission, which keeps the copier free." hidden>Use code <b>${SUPPORT_CODE}</b><span class="off"> · a discount at Vest</span></button>
           <button class="health" data-act="health" title="Vest's build, this version and the API budget. Click for the status card and the site check." aria-label="Status" aria-expanded="false"><span class="dot gray"></span><span class="hsum">Starting…</span></button>
         </div>
         <div class="scard cx-card" hidden>
@@ -11844,6 +12303,7 @@
     on('[data-act="collapse"]', () => setOpen(false));
     on('[data-act="dock"]', () => toggleDock());
     on('[data-act="refresh"]', () => refresh());
+    on('[data-act="codeopts"]', () => openCodeOptions());
     on('[data-act="tocol"]', () => {
       S.colFloat = false;
       store.set(COL_FLOAT_KEY, false);
@@ -11899,7 +12359,7 @@
       copySupportCode().then((ok) =>
         toast(
           ok
-            ? `Code ${SUPPORT_CODE} copied: at least ${SUPPORT_PCT}% off at Vest's checkout. It pays me a commission, which keeps the copier free.`
+            ? `Code ${SUPPORT_CODE} copied: a discount at Vest's checkout. It pays me a commission, which keeps the copier free.`
             : `Code: ${SUPPORT_CODE}`,
         ),
       ),
@@ -11907,6 +12367,7 @@
     // shown unless this account already uses the code
     root.querySelector('[data-act="code"]').hidden = (store.get(SUPPORT_KEY, null) || {}).answered === 'had-code';
     wireCol(root);
+    wirePop(root);
     return root;
   }
 
@@ -12112,24 +12573,21 @@
 
   // One view at a time. Tabs: accounts (Copier) · trade · summary (P&L). Sheets over the card, with a back arrow:
   // settings · support (Help) · site (the site check, from the status card) · share. Rules = the first-run terms.
-  const currentView = () =>
-    S.siteOpen
-      ? 'site'
-      : S.appearOpen
-        ? 'appearance'
-        : S.shareOpen
-          ? 'share'
-          : S.supportOpen
-            ? 'support'
-            : S.tradeOpen
-              ? 'trade'
-              : S.summaryOpen
-                ? 'summary'
-                : S.settingsOpen
-                  ? 'settings'
-                  : S.rulesOpen
-                    ? 'rules'
-                    : 'accounts';
+  // The panel's own view; the popup's views (P&L and Share, Settings, Appearance, Help) don't replace it (v0.43).
+  const currentView = () => (S.siteOpen ? 'site' : S.tradeOpen ? 'trade' : S.rulesOpen ? 'rules' : 'accounts');
+  const POP_VIEWS = ['summary', 'share', 'settings', 'appearance', 'support'];
+  const popView = () =>
+    S.shareOpen
+      ? 'share'
+      : S.summaryOpen
+        ? 'summary'
+        : S.settingsOpen
+          ? 'settings'
+          : S.appearOpen
+            ? 'appearance'
+            : S.supportOpen
+              ? 'support'
+              : null;
   const SHEETS = {
     settings: 'Settings',
     appearance: 'Appearance',
@@ -12261,8 +12719,8 @@
       y = clampPx(want.y, B.t, B.b - Math.min(320, B.b - B.t));
       panel.style.maxHeight = Math.max(PANEL_MIN_H, B.b - y) + 'px';
     } else {
-      // the terms and the code question ignore a panel made small: nothing to scroll past or miss
-      const roomy = !S.ack || codeAskDue();
+      // the terms ignore a panel made small: nothing to scroll past or miss
+      const roomy = !S.ack;
       panel.style.maxHeight = Math.max(PANEL_MIN_H, Math.min((!roomy && saved.h) || Infinity, B.b - B.t)) + 'px';
       y = clampPx(want.y, B.t, B.b - panel.offsetHeight);
     }
@@ -12401,7 +12859,7 @@
   S.colFloat = store.get(COL_FLOAT_KEY, false) === true;
   const shownEl = (el) => !!el && el.getClientRects().length > 0;
   function vestFormCard() {
-    const f = document.querySelector('[data-testid="order-form"]');
+    const f = document.querySelector(`[data-testid="${PANEL_TERMS[0]}"]`);
     return shownEl(f) && f.parentElement ? f : null;
   }
   function vestHeader() {
@@ -12414,7 +12872,7 @@
       _pageCss = document.createElement('style');
       _pageCss.id = 'vc-next-page';
       // only while the copier's panel is on the page: should it go, Vest's form shows again by itself
-      _pageCss.textContent = 'html.vc-hide-form:has(#vc-host) [data-testid="order-form"]{visibility:hidden !important}';
+      _pageCss.textContent = `html.vc-hide-form:has(#vc-host) [data-testid="${PANEL_TERMS[0]}"]{visibility:hidden !important}`;
     }
     if (!_pageCss.isConnected) (document.head || document.documentElement).appendChild(_pageCss);
     document.documentElement.classList.toggle('vc-hide-form', !!on);
@@ -12433,6 +12891,23 @@
       renderDock();
     }
     return false;
+  }
+  // On load the panel is built before Vest's app draws its order card, so it showed as the old floating panel for about
+  // half a second, then moved into the card (Jay, 2026-12-03). Where it will sit in the card, it stays out of sight
+  // until the card is there, or CARD_WAIT_MS has passed (no card: it floats, as before). `visibility`, not `display`:
+  // placeCol and showOnThisPage read `display`. A reload turns copying off, so nothing is copying while it waits.
+  const CARD_WAIT_MS = 3000;
+  let _holdT = null;
+  function holdForCard() {
+    if (!_root || S.colFloat || window.innerWidth < COL_MIN_W || !onTradePage() || vestFormCard()) return;
+    _root.host.style.visibility = 'hidden';
+    _holdT = setTimeout(showHeld, CARD_WAIT_MS);
+  }
+  function showHeld() {
+    if (!_holdT) return;
+    clearTimeout(_holdT);
+    _holdT = null;
+    if (_root) _root.host.style.visibility = '';
   }
   // Puts the panel over Vest's order card (and the bar in Vest's header); false: not in the column, place it as before.
   function placeCol(panel) {
@@ -12477,6 +12952,7 @@
     });
     pageCss(st && shownEl(panel)); // Vest's form is hidden only once the panel is drawn over it
     placeBar(panel);
+    showHeld();
     return true;
   }
   // The widest empty run in Vest's header, between its own links and buttons (our bar is drawn over it).
@@ -12506,7 +12982,7 @@
     const fits = room >= BAR_GAP_MIN;
     panel.classList.toggle('nobar', !fits);
     bar.hidden = !fits;
-    if (!fits) return closeHMenu();
+    if (!fits) return closeHMenuFrom(bar);
     const z = zoomOf();
     Object.assign(bar.style, {
       left: (g.left + 16) / z + 'px',
@@ -12523,7 +12999,7 @@
       // still too wide fully folded: nothing clipped, the panel's own line carries it
       panel.classList.add('nobar');
       bar.hidden = true;
-      closeHMenu();
+      closeHMenuFrom(bar);
     }
   }
   // the status words and buttons the bar and the panel's own line share
@@ -12644,7 +13120,7 @@
     const back = ch.querySelector('.colback');
     back.hidden = !!gate || view === 'trade' || (view === 'rules' && !S.ack);
     back.querySelector('.colt').textContent = names[view] || '';
-    accountsCtl(!gate && !S.siteOpen && view === 'accounts' && !codeAskDue());
+    accountsCtl(!gate && !S.siteOpen && view === 'accounts');
   }
   // Accounts in the order card: what copying is doing, Turn on / off and Flatten all on top of the accounts, so picking
   // them and starting the copier happen in one place (the header bar has the same two)
@@ -12660,15 +13136,18 @@
   }
   const HMENU = [
     ['accounts', 'Accounts', 'the master and its followers'],
-    ['summary', 'P&L and Share', ''],
-    ['settings', 'Settings', 'fast mode, cap-to-fit'],
+    ['summary', 'P&L, Share and Claim', ''],
+    ['settings', 'Settings', ''],
+    ['codeopts', 'Support the copier', 'code AMPED at checkout'],
     ['appearance', 'Appearance', ''],
     ['support', 'Help and rules', ''],
     ['report', 'Report a problem', ''],
     ['refresh', 'Reload accounts', ''],
     ['float', 'Float the panel instead', ''],
   ];
+  let _hmenuFrom = null; // the bar that opened the menu: the header's, or the panel's own line
   function openHMenu(btn) {
+    _hmenuFrom = btn && btn.closest('.hbar, .colbar, .colacc');
     const menu = _root.querySelector('.hmenu');
     menu.innerHTML = HMENU.map(
       ([k, t, sub]) =>
@@ -12687,6 +13166,11 @@
   function closeHMenu() {
     const menu = _root && _root.querySelector('.hmenu');
     if (menu) menu.hidden = true;
+  }
+  // Only when the header's bar is the one going away. With no room in Vest's header (a zoomed-in page: issue #7, 115%)
+  // the bar stays folded into the panel's line, and closing the menu on every check shut the line's Menu within 0.4s.
+  function closeHMenuFrom(bar) {
+    if (_hmenuFrom && _hmenuFrom === bar) closeHMenu();
   }
   function hbAct(k, btn) {
     if (k === 'more') {
@@ -12713,6 +13197,7 @@
       const k = b.dataset.hm;
       if (k === 'report') return openReport();
       if (k === 'refresh') return refresh();
+      if (k === 'codeopts') return openCodeOptions();
       if (k === 'float') {
         S.colFloat = true;
         store.set(COL_FLOAT_KEY, true);
@@ -13118,7 +13603,8 @@
   function showOnThisPage() {
     const host = _root && _root.host;
     if (!host) return;
-    const show = !S.tradeOnly || onTradePage() || !S.ack || codeAskDue() || !!(S.orphan && S.orphan.list.length);
+    // the terms wait for the Trade page like the rest (they popped up over Vest's affiliate pages, Jay 2026-12-04)
+    const show = !S.tradeOnly || onTradePage() || !!(S.orphan && S.orphan.list.length);
     if ((host.style.display !== 'none') === show) return;
     host.style.display = show ? '' : 'none';
     if (show) place();
@@ -13145,26 +13631,50 @@
     }
   }, 400);
 
+  // Menu › Support the copier: Settings, scrolled to the code choice.
+  function openCodeOptions() {
+    setView('settings');
+    const h = _root && _root.querySelector('#set-support');
+    if (h) h.scrollIntoView({ block: 'start' });
+  }
+  // The popup's views open over the panel, which keeps its view (the order panel stays on Trade, its bracket on the chart).
+  function setPop(v) {
+    if (v) {
+      // a chart pick waiting for a click or a key ends when the popup opens: its keys are the popup's now
+      if (S.pick) stopPick(true);
+      if (S.legPick) stopLegPick();
+    }
+    S.summaryOpen = v === 'summary';
+    S.settingsOpen = v === 'settings';
+    S.appearOpen = v === 'appearance';
+    S.supportOpen = v === 'support';
+    S.shareOpen = v === 'share';
+  }
+  function closePop() {
+    if (!popView()) return;
+    setPop(null);
+    render();
+  }
   function setView(v) {
+    if (POP_VIEWS.includes(v)) {
+      setPop(v);
+      return render();
+    }
     if (v !== 'trade') {
       stopPick(true);
       clearBracketLines();
     }
-    if (['accounts', 'trade', 'summary'].includes(v)) S.lastTab = v;
+    if (['accounts', 'trade'].includes(v)) S.lastTab = v;
+    setPop(null);
     S.tradeOpen = v === 'trade';
-    S.summaryOpen = v === 'summary';
-    S.settingsOpen = v === 'settings';
-    S.appearOpen = v === 'appearance';
     S.rulesOpen = v === 'rules';
-    S.supportOpen = v === 'support';
-    S.shareOpen = v === 'share';
     S.siteOpen = false;
     if (!S.tradeOpen) unwatchUnused(); // the price feed is only needed by the Trade tab and breakeven
     render();
   }
   // Back from a sheet (Settings, Help, the site check, Share) to the tab it was opened from.
   function closeSheet() {
-    setView(S.lastTab || 'accounts');
+    setView(['accounts', 'trade'].includes(S.lastTab) ? S.lastTab : 'accounts');
   }
   // ⋯ › Report a problem: Help, scrolled to the report box.
   function openReport() {
@@ -13464,25 +13974,18 @@
     const view = currentView(),
       sheet = !gate && SHEETS[view] ? view : null;
     panel.classList.toggle('sheet', !!sheet);
-    const ask = !gate && codeAskDue(); // the code question takes the panel, like the terms before it
-    panel.classList.toggle('first', ask || (!gate && view === 'rules' && !S.ack));
+    panel.classList.toggle('first', !gate && view === 'rules' && !S.ack);
     _root.querySelector('#sheett').textContent = sheet ? SHEETS[sheet] : '';
     // the Trade, Share, Help and first-run views keep their DOM between renders (typing, a ticked box)
-    const keeps =
-      ask || (!gate && (S.tradeOpen || S.supportOpen || S.shareOpen || (S.rulesOpen && !S.settingsOpen && !S.ack)));
+    const keeps = !gate && (S.tradeOpen || (S.rulesOpen && !S.ack));
     if (!keeps || S.siteOpen) body.dataset.view = '';
     if (!gate && !S.siteOpen) delete body.dataset.check;
     if (gate) renderGate(body, gate);
-    else if (ask) renderCodeAsk(body);
     else if (S.siteOpen) renderSiteCheck(body);
-    else if (S.shareOpen) renderShare(body);
-    else if (S.supportOpen) renderSupportTab(body);
     else if (S.tradeOpen) renderTrade(body);
-    else if (S.settingsOpen) renderSettings(body);
-    else if (S.appearOpen) renderAppearance(body);
     else if (S.rulesOpen) renderRules(body);
-    else if (S.summaryOpen) renderSummary(body);
     else renderCopier(body);
+    renderPop(gate);
     renderStatus(gate);
     _root.querySelectorAll('.tab[data-tab]').forEach((b) => {
       b.classList.toggle('on', b.dataset.tab === view);
@@ -13494,6 +13997,105 @@
     place();
     renderDock();
     showOnThisPage();
+  }
+
+  // The popup: centred, a light dim, the panel and the header bar above it. Closes on ✕, Esc or a press outside it.
+  function renderPop(gate) {
+    const pop = _root.querySelector('.pop'),
+      pb = pop.querySelector('.pop-body');
+    const v = !gate && !S.siteOpen ? popView() : null; // Vest's update check takes over: the popup waits
+    if (!v) {
+      pop.hidden = true;
+      pb.dataset.view = '';
+      return;
+    }
+    const z = zoomOf(),
+      card = pop.querySelector('.pop-card'),
+      zs = z === 1 ? '' : String(z);
+    if (card.style.zoom !== zs) card.style.zoom = zs;
+    pop.hidden = false;
+    pop.querySelectorAll('[data-pop]').forEach((b) => {
+      const on = b.dataset.pop === (v === 'share' ? 'summary' : v);
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    if (!S.supportOpen && !S.shareOpen) pb.dataset.view = ''; // Help and Share keep their DOM (typing, a ticked box)
+    if (S.shareOpen) renderShare(pb);
+    else if (S.supportOpen) renderSupportTab(pb);
+    else if (S.settingsOpen) renderSettings(pb);
+    else if (S.appearOpen) renderAppearance(pb);
+    else renderSummary(pb);
+    placePopCard();
+  }
+  // The card: up to 620px wide and the window's height less a margin, in the text size's units (the card is zoomed), in
+  // the space beside the order panel when there's room for it (the panel sits above the dim and would cover it), never
+  // under Vest's header (the copier's bar is there).
+  const POP_TOP = 64,
+    POP_MARGIN = 16;
+  function placePopCard() {
+    const pop = _root && _root.querySelector('.pop');
+    if (!pop || pop.hidden) return;
+    const card = pop.querySelector('.pop-card'),
+      z = zoomOf(),
+      W = window.innerWidth,
+      H = window.innerHeight,
+      panel = _root.querySelector('.panel'),
+      r = panel && _root.host.style.display !== 'none' ? panel.getBoundingClientRect() : null;
+    let L = 0,
+      R = W,
+      beside = !(r && r.width);
+    if (r && r.width) {
+      // the wider side of the panel, if the card fits there at a useful width
+      const [l2, r2] = r.left >= W - r.right ? [0, r.left] : [r.right, W];
+      if (r2 - l2 - POP_MARGIN * 2 >= 420 * z) {
+        [L, R] = [l2, r2];
+        beside = true;
+      }
+    }
+    pop.classList.toggle('over', !beside); // no room beside it: over the panel, Flatten all in the popup's header
+    const w = Math.min(620 * z, R - L - POP_MARGIN * 2);
+    card.style.width = w / z + 'px';
+    card.style.maxHeight = Math.max(200, H - POP_TOP - POP_MARGIN) / z + 'px';
+    const h = card.getBoundingClientRect().height;
+    const top = Math.max(POP_TOP, Math.min((H - h) / 2, H - POP_MARGIN - h));
+    card.style.left = (L + (R - L - w) / 2) / z + 'px';
+    card.style.top = top / z + 'px';
+  }
+  function wirePop(root) {
+    const pop = root.querySelector('.pop');
+    pop.querySelectorAll('[data-pop]').forEach((b) => (b.onclick = () => setView(b.dataset.pop)));
+    pop.querySelector('[data-act="pop-x"]').onclick = () => closePop();
+    pop.querySelector('[data-act="pop-flat"]').onclick = () => flattenAll(); // acts at once, no confirmation
+    // a press anywhere outside the card closes it, without taking the press (Vest's own Close still gets its click); the
+    // panel and the header bar count as inside, so trading from them leaves the popup open
+    const card = pop.querySelector('.pop-card');
+    document.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (pop.hidden) return;
+        const path = e.composedPath();
+        if (path.includes(card)) return;
+        const inCopier = path.some(
+          (n) => n && n.classList && ['panel', 'hbar', 'hmenu', 'menu'].some((c) => n.classList.contains(c)),
+        );
+        if (!inCopier) closePop();
+      },
+      true,
+    );
+    // A click on Vest's chart is a click in its frame: the page never sees the press, only losing focus to the frame
+    // (Jay, 2026-12-04: clicking the chart didn't close the popup). That closes the popup and the Menu too.
+    window.addEventListener('blur', () =>
+      setTimeout(() => {
+        if (document.activeElement && document.activeElement.tagName === 'IFRAME') {
+          closeHMenu();
+          closePop();
+        }
+      }, 0),
+    );
+    // a press held in the popup holds live redraws, like one in the panel (a redraw between press and release loses it)
+    card.addEventListener('pointerdown', () => (_pointerDown = true), true);
+    window.addEventListener('resize', () => !pop.hidden && placePopCard());
+    window.addEventListener('keydown', (e) => e.key === 'Escape' && popView() && closePop(), true);
   }
 
   // The check list: required checks, then the extras (which never block copying).
@@ -16306,8 +16908,13 @@
     if (!p) return toast(`Set the ${kind === 'sl' ? 'stop' : 'target'} points first, or click the chart.`);
     addLeg(kind, p, sym);
   }
+  // a key typed in a box (Help's report, a setting) is never an order (Codex's review of v0.43: Enter in Help placed one)
+  const typingIn = (e) =>
+    e
+      .composedPath()
+      .some((n) => n instanceof HTMLElement && (n.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName)));
   const onLegKey = (e) => {
-    if (!S.legPick) return;
+    if (!S.legPick || typingIn(e)) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       stopLegPick();
@@ -18281,9 +18888,6 @@
       store.set(COL_FLOAT_KEY, S.colFloat);
       place();
       render();
-    } else if (o === 'supportapply') {
-      setSupportChoice(supportOn() ? 'no' : 'yes');
-      render();
     } else if (o === 'updates') {
       S.checkUpdates = !S.checkUpdates;
       saveOpts();
@@ -18319,6 +18923,9 @@
     }
   }
   function renderSettings(body) {
+    // a refresh while the custom code is being typed would wipe the box: it waits until the box loses focus
+    if (_root && _root.activeElement && _root.activeElement.id === 'own-code' && body.contains(_root.activeElement))
+      return;
     const option = optionHtml(openOpts(body));
     body.innerHTML = `
       <div class="settings">
@@ -18371,17 +18978,79 @@
         )}
         <div class="set-row"><button class="ghostbtn" data-act="check-now">Check now</button>
           <a class="ghostbtn" href="${REPO_URL}" target="_blank" rel="noopener">GitHub ${ICON.ext}</a></div>
-        <div class="set-h">Support the copier</div>
-        ${option(
-          'supportapply',
-          supportOn(),
-          `Use code ${SUPPORT_CODE} at checkout`,
-          `At least ${SUPPORT_PCT}% off Vest purchases. It pays me a commission, which keeps the copier free.`,
-          `On, the copier puts <b>${SUPPORT_CODE}</b> in Vest's code box each time you open a purchase window, in place of another code. You confirm it at your next checkout and see a short note after that. A code you type or pick stays for that purchase window. If your account has no code yet, turning this on links it to ${SUPPORT_CODE} permanently. You're asked again after updates.`,
-        )}
+        <div class="set-h" id="set-support">Support the copier</div>
+        <div class="opt" data-o="codemode"><div class="opt-txt"><div class="opt-name">Code at checkout</div>
+          <div class="opt-short">The copier works the same whatever you pick.</div></div></div>
+        <div class="codemodes" data-codemode role="radiogroup" aria-label="Code at checkout">${[
+          ['ask', 'Ask me at checkout', `Use ${SUPPORT_CODE}, Always, Not now or Don't show again`, true],
+          ['always', `Always use ${SUPPORT_CODE}`, 'My code: a discount for you, a commission for me'],
+          [
+            'own',
+            'Always use a custom code',
+            "A code you'd rather use (another affiliate's, a friend's), put in at every checkout instead of your account's",
+          ],
+          ['off', "Don't show anything", "The copier leaves Vest's code box alone"],
+        ]
+          .map(
+            ([v, l, d, def]) =>
+              `<label class="cm${codeMode() === v ? ' on' : ''}"><input type="radio" name="codemode" value="${v}"${codeMode() === v ? ' checked' : ''}>
+                <span class="cm-l">${l}${def ? '<i class="cm-def">default</i>' : ''}<span class="cm-d">${d}</span>${
+                  v === 'own' && codeMode() === 'own'
+                    ? `<input class="cm-code" id="own-code" maxlength="32" spellcheck="false" autocomplete="off" placeholder="Type the code" value="${esc(supportSaved().own || '')}">${
+                        _ownRefused && _ownRefused === ownCode()
+                          ? `<span class="cm-warn">Vest didn't accept ${esc(_ownRefused)} last time. Check it.</span>`
+                          : ''
+                      }`
+                    : ''
+                }</span></label>`,
+          )
+          .join('')}</div>
         <div class="set-row"><button class="ghostbtn" data-act="copy-code">${ICON.copy} Copy code ${SUPPORT_CODE}</button></div>
       </div>`;
     wireOptions(body);
+    body.querySelectorAll('[data-codemode] input[type="radio"]').forEach(
+      (b) =>
+        (b.onchange = () => {
+          setCodeMode(b.value);
+          render();
+          if (b.value === 'own' && !ownCode()) {
+            const f = body.querySelector('#own-code');
+            if (f) f.focus();
+          }
+        }),
+    );
+    // The custom code: letters and digits, kept only when it's whole and committed (Enter, or leaving the box), and only
+    // while "my own code" is still the choice. A half-typed code never reaches a checkout. Nothing is redrawn here: a
+    // redraw between the press and the release on another choice would lose that click.
+    const own = body.querySelector('#own-code');
+    if (own) {
+      own.oninput = () => {
+        const c = own.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (own.value !== c) own.value = c;
+      };
+      // never `return false` here: an on-handler returning false cancels the key, and nothing could be typed (Jay's live
+      // test, 2026-12-04)
+      own.onkeydown = (e) => {
+        if (e.key === 'Enter') own.blur();
+      };
+      // Vest's own keyboard shortcuts swallowed the typing (Jay, 2026-12-04), as in the copier's other boxes
+      ['keydown', 'keyup', 'keypress'].forEach((ev) => own.addEventListener(ev, (e) => e.stopPropagation()));
+      own.onchange = () => {
+        const c = own.value;
+        if (codeMode() !== 'own' || (c && !OWN_CODE_RE.test(c))) return;
+        if (c === (supportSaved().own || '')) return;
+        setCodeMode('own', c, true);
+        diag('support', { outcome: 'own-code', set: !!c });
+        logEvent(
+          'info',
+          c
+            ? `Your custom code ${c} goes in at each checkout (Settings › Support the copier changes it).`
+            : 'No custom code yet: type one to use it at each checkout.',
+        );
+        const w = body.querySelector('.cm-warn');
+        if (w) w.remove();
+      };
+    }
     body.querySelector('[data-act="check-now"]').onclick = () => checkForUpdate(true);
     body.querySelector('[data-act="copy-code"]').onclick = () =>
       copySupportCode().then((ok) => toast(ok ? `Code ${SUPPORT_CODE} copied.` : `Code: ${SUPPORT_CODE}`));
@@ -18495,22 +19164,19 @@
     const risk = `
         <div class="rules-h">Your risk</div>
         <ul class="rules-list">
-          <li>STRATUH Copier <b>places real orders on live accounts</b>, automatically, using your logged-in Vest session.</li>
-          <li>Copies can be late, fail, fill at a different price or size, or be missed entirely, for example when Vest
-            changes its site, rejects an order or is slow. <b>Watch your accounts</b> while it runs.</li>
-          <li><b>You alone are responsible</b> for every order it sends and every trade on your accounts, including any
-            loss, drawdown breach or failed evaluation.</li>
-          <li>It is provided free and <b>as is, with no warranty</b>. Its author accepts <b>no responsibility or liability</b>
-            for anything that happens while you use it.</li>
-          <li>It is not affiliated with or endorsed by Vest Markets. Whether your prop program allows a trade copier is
-            yours to check. Nothing here is financial advice.</li>
+          <li>It places <b>real orders on live accounts</b>, using your Vest session. Copies can be late, fail or be
+            missed: <b>watch your accounts</b> while it runs.</li>
+          <li><b>You alone are responsible</b> for every order and every trade. It's free, as is, with <b>no warranty</b>,
+            and its author isn't liable for any loss.</li>
+          <li>Not affiliated with Vest Markets. Whether your prop program allows a copier is yours to check. Not
+            financial advice.</li>
         </ul>
-        <div class="rules-h">Free, with my code</div>
+        <div class="rules-h">My code</div>
         <ul class="rules-list">
-          <li>STRATUH Copier is free, and it works the same with or without my code. <b>${SUPPORT_CODE}</b> gives you
-            at least ${SUPPORT_PCT}% off Vest purchases and pays me a commission, which keeps the copier free.</li>
-          <li><b>You choose.</b> After this, the copier asks whether to use ${SUPPORT_CODE}, and asks again after updates.
-            Nothing happens at checkout until you say yes, and <b>Settings → Support the copier</b> changes it any time.</li>
+          <li>At Vest's checkout you may be asked to use my code <b>${SUPPORT_CODE}</b> (a discount for you, a commission
+            for me). You can if you want. You don't have to, and the copier works the same either way.</li>
+          <li>Nothing changes unless you click. To stop using it: <b>Stop always</b> on the checkout line, or
+            <b>Settings → Support the copier</b>.</li>
         </ul>
         <div class="rules-terms">Full terms: <a href="${REPO_URL}/blob/main/DISCLAIMER.md" target="_blank" rel="noopener">Disclaimer</a>
           · <a href="${REPO_URL}/blob/main/LICENSE" target="_blank" rel="noopener">License</a></div>`;
@@ -18520,15 +19186,26 @@
     if (S.ack) return setView('support'); // accepted: the rules live in Help
     if (body.dataset.view === 'rules-first') return; // a re-render would untick the box
     body.dataset.view = 'rules-first';
-    const { how, risk } = rulesHtml();
     body.innerHTML = `
       <div class="rules">
-        <div class="rules-h big">Before you use STRATUH Copier</div>
-        ${risk}
-        <div class="rules-h">How it works</div>
-        ${how}
+        <div class="rules-h big">${S.ackOld ? 'Terms updated' : 'Before you use STRATUH Copier'}</div>
+        ${
+          S.ackOld
+            ? `<div class="rules-new"><b>What changed</b>My code is now offered at Vest's checkout instead of asked once. Use it
+                if you want, or don't: nothing changes unless you click. Rather use another code? Set it once in
+                <b>Settings → Support the copier</b> and it goes in at every checkout.</div>`
+            : ''
+        }
+        <ul class="rules-list short">
+          <li>It places <b>real orders on live accounts</b>. Copies can be late, fail or be missed: watch your accounts.</li>
+          <li><b>You're responsible</b> for every trade. Free, as is, no warranty. Not affiliated with Vest Markets.</li>
+          <li>At checkout you may be asked to use my code <b>${SUPPORT_CODE}</b> (a discount for you, a commission for me).
+            Use it if you want. You don't have to. To stop: <b>Settings → Support the copier</b>.</li>
+        </ul>
+        <div class="rules-terms"><a href="${REPO_URL}/blob/main/DISCLAIMER.md" target="_blank" rel="noopener">Read the full terms</a>
+          · <a href="${REPO_URL}#readme" target="_blank" rel="noopener">How it works</a></div>
         <label class="rules-accept"><input type="checkbox" id="rl-check">
-          I have read this. I use STRATUH Copier entirely at my own risk, and its author is not responsible for any loss.</label>
+          I've read this and use STRATUH Copier at my own risk.</label>
         <div class="rules-btns"><button class="armbtn" id="rl-agree" disabled>Accept and continue</button></div>
       </div>`;
     const check = body.querySelector('#rl-check'),
@@ -18663,7 +19340,8 @@
     body.innerHTML = `
       <div class="help support-tab">
         <div class="links">STRATUH Copier v${VERSION} · ${link(`${REPO_URL}/blob/main/CHANGELOG.md`, "What's new")} ·
-          ${link(`${REPO_URL}/blob/main/docs/USER-GUIDE.md`, 'Guide')} · ${link('https://xamped.github.io/Vest-Copier/tutorial/', 'Tutorial')}</div>
+          ${link(`${REPO_URL}/blob/main/docs/USER-GUIDE.md`, 'Guide')} · ${link('https://xamped.github.io/Vest-Copier/tutorial/', 'Tutorial')} ·
+          ${link('https://youtu.be/2halihW34fc', 'Video')} · ${link('https://stratuh.com', 'stratuh.com')}</div>
         <div class="grp"><span class="eyebrow">Report a problem</span>
           <textarea class="report-note" id="rp-note" rows="4" aria-label="What happened"
             placeholder="What happened, and what did you expect? Which accounts, roughly when?"></textarea>
@@ -18674,7 +19352,7 @@
         <div class="grp">
           <a class="lrow" href="${DISCORD_URL}" target="_blank" rel="noopener"><span>Join the Discord</span><span class="hint">questions, setup help</span>${ICON.ext}</a>
           <button class="lrow" id="sp-idea"><span>Share an idea</span><span class="hint">on GitHub</span>${ICON.ext}</button>
-          <button class="lrow" id="sp-copy"><span>Support code <b class="code">${SUPPORT_CODE}</b></span><span class="hint">${SUPPORT_PCT}%+ off at Vest · Copy</span>${ICON.copy}</button>
+          <button class="lrow" id="sp-copy"><span>Support code <b class="code">${SUPPORT_CODE}</b></span><span class="hint">A discount at Vest · Copy</span>${ICON.copy}</button>
         </div>
         <div class="grp"><span class="eyebrow">Before you start</span>${how}</div>
         <div class="grp">${risk}</div>
@@ -20248,7 +20926,7 @@
             ${opt('hide', 'Hide amounts', 'Shows % gain (or points) instead of dollars.', S.share.hide)}
             <div class="opt"><div class="opt-txt"><div class="opt-name">Name on the card</div><div class="opt-short">Optional. Leave it empty to post without one.</div></div>
               <input class="tr-in sh-name" id="sh-name" maxlength="24" placeholder="@name" aria-label="Name on the card"></div>
-            ${opt('code', `Add code ${SUPPORT_CODE}`, `At least ${SUPPORT_PCT}% off Vest for whoever sees it.`, S.share.code)}
+            ${opt('code', `Add code ${SUPPORT_CODE}`, `A discount at Vest for whoever sees it.`, S.share.code)}
           </div>
           <div class="sh-btns"><button class="armbtn" id="sh-copy">${ICON.copy}<span>Copy image</span></button><button class="ghostbtn" id="sh-save">${ICON.save} Save PNG</button></div>
           <div class="hint" id="sh-hint"></div>
@@ -21029,10 +21707,9 @@
     const show = (html) => {
       if (run !== _loadRun) return; // a newer load is in charge
       _loadNote = html;
-      // written only where the Copier tab is what's on screen: another tab, a sheet, the site check or the code
-      // question stays as it is (a report being typed in Help was wiped by a load finishing), and the Copier tab draws
-      // the note when it's next shown
-      if (currentView() !== 'accounts' || siteGate() || codeAskDue()) return;
+      // written only where the Copier tab is what's on screen: another tab, a sheet or the site check stays as it is (a
+      // report being typed in Help was wiped by a load finishing), and the Copier tab draws the note when it's next shown
+      if (currentView() !== 'accounts' || siteGate()) return;
       body.dataset.view = '';
       body.innerHTML = html;
     };
@@ -21202,6 +21879,7 @@
     loadDock();
     applyTheme();
     _root = buildPanel();
+    holdForCard();
     setOpen(S.dock.open || !S.ack); // a first run opens fully, for the risk terms
     loadPlans();
     renderHealth();

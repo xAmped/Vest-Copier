@@ -72,9 +72,11 @@ Since v0.42 the copier lives **inside Vest's page**, in two places:
   Scale orders, a size in USD or changing your leverage). The panel has three tabs, **Trade**, **Bracket** and
   **Size** (section 6).
 - **Menu** (in the bar): **Accounts** (your master, followers and who's left out, with **Turn on copying** and
-  **Flatten all** on top), **P&L and Share**, **Settings**, **Appearance**, **Help and rules**, **Report a problem**,
-  **Reload accounts** and **Float the panel instead**. Each opens in the order panel; **‹ Trade** at its top left
-  brings you back.
+  **Flatten all** on top), **P&L, Share and Claim**, **Settings**, **Support the copier** (Settings at the AMPED code
+  choice, §12), **Appearance**, **Help and rules**, **Report a problem**, **Reload accounts** and **Float the panel
+  instead**. Accounts opens in the order panel; P&L, Settings, Support the copier, Appearance and Help open in a window
+  in the middle of the screen, with tabs to switch between them, while the order panel stays on Trade underneath.
+  Close it with **✕**, **Esc** or a click outside it. Turn off and Flatten all stay in reach the whole time.
 - **Accounts:** your **master** on top, then the **followers**, then any account that isn't copied under **Left out**,
   with the reason. One line each: the account's number in a square and its name (the one you gave it on Vest, else
   "Account 07"; the log and saved files say both, Account 07 ("Swing")) (an **Eval** or **Instant** tag when it isn't a
@@ -402,7 +404,7 @@ add and reduce, and **Add or reduce** opens under Flatten, Cancel all and BE.
 - **Only on the Trade page** (on by default) — hides the panel on Vest's other pages (Portfolio, Markets,
   Affiliate…). It keeps running and copying there, and shows on any page when something needs you (followers waiting
   on Flatten / Keep, or the first-run risk terms).
-- **Check for updates**, **Check now** and a GitHub link, and **Use code AMPED at checkout** (§12). **Theme, chart
+- **Check for updates**, **Check now** and a GitHub link, and **Code AMPED at checkout** (§12). **Theme, chart
   and text size** opens Appearance.
 
 **Menu › Appearance** holds how things look:
@@ -549,21 +551,25 @@ and exactly what **Cap-to-fit** solves by sizing each account to what it can act
 
 ## 12. The AMPED code
 
-The copier is free, and it works the same with or without my code. **AMPED** gives you at least 5% off Vest purchases and pays
-me a commission. The panel asks before using it, and asks again after updates (at most once a week, and never while
-you're copying or in a position).
+The copier is free, and it works the same with or without my code. **AMPED** gives you a discount on Vest purchases and
+pays me a commission. You choose at every checkout.
 
-- **Yes:** the copier puts AMPED in Vest's code box each time you open a purchase window. If another code is on, AMPED
-  replaces it. At your next checkout you confirm it once: **Keep AMPED**, or use your code that time. After that, a
-  short note fades by itself, and you're only asked again after an update.
-- **To use another code:** type it or pick it. It stays for that purchase window, and clicking in an empty box first
-  leaves it to you. The next time you open a purchase window, AMPED goes back in.
-- **An account with no code yet:** Yes also links it to AMPED permanently. Vest doesn't let that link change.
-- **No:** the copier leaves Vest's code box alone and links nothing.
+- **At checkout:** each time you open a purchase window, a line under Vest's code box says *Support the free copier with
+  code AMPED*, with its discount for the plans on screen (one number on the evaluation or instant page, both in the plans
+  window), and four choices:
+  - **Use AMPED:** for this checkout. The line thanks you, and **Put (your code) back** returns the code you had.
+  - **Always:** AMPED goes in now and by itself at every checkout after. The line says *AMPED is on · you chose Always*
+    each time, with **Put (your code) back** for that checkout and **Stop always**.
+  - **Not now:** the line goes for this checkout. It's back next time.
+  - **Don't show again:** no line from now on.
+- **Already on AMPED** (on Ask): no line.
+- The copier never changes the code without one of those clicks and never links your account to AMPED.
 
-**Settings → Support the copier** turns it on or off any time and has a **Copy code AMPED** button; **Help** has the code
-too. Turned off, or with the copier removed, Vest goes back to your account's own code the next time it loads, unless your
-account was linked to AMPED. Past purchases don't change.
+**Settings → Support the copier** (also **Menu › Support the copier**) has four choices: **Ask me at checkout** (the
+default), **Always use AMPED**, **Always use a custom code** (a code you'd rather use, another affiliate's or a friend's, instead of
+your account's: type it once, press Enter, and it goes in at every checkout, with the line saying *(code) is on · your
+custom code*, **Put back** and **Stop**; if Vest refuses it, the line, the log and Settings say so) and **Don't show anything**. There's a **Copy code AMPED** button too; **Help** has the code too. If your Vest account signed up with AMPED, Vest fills it in at
+checkout by itself, with or without the copier. Past purchases don't change.
 
 ## 13. Troubleshooting
 
