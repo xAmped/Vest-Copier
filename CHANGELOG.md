@@ -2,6 +2,12 @@
 
 Newest first. To update, click **Install** on the update row that appears in the panel whenever there's a newer version.
 
+## v0.43.1
+Copying works again after Vest's site update of December 22.
+
+- **Vest changed how its site sends orders,** and the copier's site check turned copying off until this update
+  ("Vest's order code: No longer found"). The copier now reads Vest's new way, and still understands the old one.
+
 ## v0.43.0
 Settings, P&L and Help open in their own window, my code is offered at checkout, and the terms say it plainly.
 

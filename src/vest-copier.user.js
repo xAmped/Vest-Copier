@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vest Copier
 // @namespace    vestcopier
-// @version      0.43.0
+// @version      0.43.1
 // @description  Copies a master Vest account's trades to your other Vest accounts, live, and adds a points-based order panel.
 // @author       xAmped
 // @license      STRATUH Copier License — free to use, no selling; see LICENSE
@@ -38,7 +38,7 @@
     })(),
   };
 
-  const VERSION = '0.43.0';
+  const VERSION = '0.43.1';
   // The next-panel test build (tools/copy-next.sh turns this on in the copy it puts on the review share): its own
   // name in Tampermonkey, never offered the public release as an update.
   const NEXT = false;
@@ -312,7 +312,11 @@
       c = decodeJwt(t);
     if (c.userId && !c.accountId && c.exp) userToken = t;
   };
-  const acctIdFromAuth = (auth) => (auth ? decodeJwt(bearer(auth)).accountId || null : null);
+  // Whose request it is. Vest's page named the account in a per-account token until its build of 2026-12-22; since then
+  // it sends the user's own token with the account in a header (ACCT_HEADER). Either is read.
+  const ACCT_HEADER = 'X-Vest-Account-ID';
+  const acctOfRequest = (auth, acctHeader) =>
+    (auth && decodeJwt(bearer(auth)).accountId) || (acctHeader ? String(acctHeader).trim() : '') || null;
   // While the difference is in doubt (the PC's clock just moved), a session that was seen isn't called expired here:
   // Vest answers 401 if it is. Calling a good one expired stopped every read (balances, the Trade tab's position).
   const userTokenOk = () => userToken && (_clockDoubt || decodeJwt(userToken).exp * 1000 > vestNow() + 5000);
@@ -432,12 +436,12 @@
   // A completed request made by the page. Picks up the user's session token, and when armed, mirrors the master's
   // order requests. Requests Vest refused (non-2xx) are never copied.
   // `via`: the hook that saw it, 'xhr' or 'fetch' (Vest sends its orders over XHR: axios), recorded in the diagnostics
-  const onRequest = (url, reqBody, resBody, auth, method, status, via) => {
+  const onRequest = (url, reqBody, resBody, who, method, status, via) => {
     const action = orderAction(url);
     if (action && status >= 200 && status < 300) refreshSoon(); // any order on any account: balances catch up at once
     if (!S.armed || !action) return;
     const res = parseJson(resBody, {}) || {};
-    const acct = acctIdFromAuth(auth) || res.accountId || null;
+    const acct = who || res.accountId || null;
     if (!acct || acct !== S.master) return; // only the master is mirrored
     const req = parseJson(reqBody, {}) || {};
     method = String(method || 'POST').toUpperCase();
@@ -492,9 +496,12 @@
   // fetch
   window.fetch = function (input, init) {
     const url = typeof input === 'string' ? input : (input && input.url) || '';
-    let auth = null;
+    let auth = null,
+      who = null;
     try {
-      auth = new Headers((init && init.headers) || (input && input.headers) || {}).get('authorization');
+      const h = new Headers((init && init.headers) || (input && input.headers) || {});
+      auth = h.get('authorization');
+      who = acctOfRequest(auth, h.get(ACCT_HEADER));
     } catch {
       /* best effort: nothing to do if this fails */
     }
@@ -510,7 +517,7 @@
       /* best effort: nothing to do if this fails */
     }
     try {
-      if (method !== 'GET') pending = maybeFast(url, body, auth, method, 'fetch');
+      if (method !== 'GET') pending = maybeFast(url, body, who, method, 'fetch');
     } catch {
       /* best effort: nothing to do if this fails */
     }
@@ -529,7 +536,7 @@
             .text()
             .then(
               (t) =>
-                pending ? settleFast(pending, t, r.status) : onRequest(url, body, t, auth, method, r.status, 'fetch'),
+                pending ? settleFast(pending, t, r.status) : onRequest(url, body, t, who, method, r.status, 'fetch'),
               () => pending && settleFast(pending, null, r.status, true),
             ),
         () => pending && settleFast(pending, null, 0), // network failure: Vest may or may not have the order
@@ -549,7 +556,7 @@
     if (/^authorization$/i.test(k)) {
       if (this.__vc) this.__vc.auth = v;
       offerUser(v);
-    }
+    } else if (this.__vc && String(k).toLowerCase() === ACCT_HEADER.toLowerCase()) this.__vc.acctH = v;
     return _setH.apply(this, arguments);
   };
   XMLHttpRequest.prototype.send = function (b) {
@@ -558,7 +565,7 @@
       let pending = null;
       try {
         if (vc.method !== 'GET') vc.lev = notePageRequest(vc.url, vc.method, b); // first, as in the fetch hook
-        pending = vc.method !== 'GET' ? maybeFast(vc.url, b, vc.auth, vc.method, 'xhr') : null;
+        pending = vc.method !== 'GET' ? maybeFast(vc.url, b, acctOfRequest(vc.auth, vc.acctH), vc.method, 'xhr') : null;
       } catch {
         /* best effort: nothing to do if this fails */
       }
@@ -574,7 +581,7 @@
           }
           if (vc.lev) pageRequestDone(vc.lev, this.status);
           if (pending) settleFast(pending, r, this.status);
-          else onRequest(vc.url, b, r, vc.auth, vc.method, this.status, 'xhr');
+          else onRequest(vc.url, b, r, acctOfRequest(vc.auth, vc.acctH), vc.method, this.status, 'xhr');
         },
         { once: true },
       );
@@ -3649,10 +3656,11 @@
   // Fast mode copies the master's order the moment it goes out, not after Vest answers: the followers' orders leave
   // with the master's, so they fill as close to it as the connection allows. Returns a `pending` descriptor for the
   // answer (settleFast), or null when the order is copied from the answer as usual.
-  function maybeFast(url, reqBody, auth, method, via) {
+  // `who`: the account the request is for (acctOfRequest)
+  function maybeFast(url, reqBody, who, method, via) {
     return method === 'POST' && orderAction(url) === 'open'
-      ? maybeFastOpen(url, reqBody, auth, via)
-      : maybeFastAction(url, reqBody, auth, method, via);
+      ? maybeFastOpen(url, reqBody, who, via)
+      : maybeFastAction(url, reqBody, who, method, via);
   }
   const settleFast = (pending, resBody, status, unreadable = false) =>
     pending.action
@@ -3667,11 +3675,11 @@
   //  - removing a stop or target: refused on the master, the follower would be left without one the master still has;
   //  - limit closes, reduces and adds (their order id tracks the copies; they rest at their price anyway);
   //  - cancels (a cancel Vest refuses usually means the master's limit just filled: the followers keep theirs).
-  function maybeFastAction(url, reqBody, auth, method, via) {
+  function maybeFastAction(url, reqBody, who, method, via) {
     if (!S.armed || !S.fast || S.flattening) return null; // during Flatten All the answer path says "not copied"
     const action = orderAction(url);
     if (!action || action === 'open' || action === 'cancel-order') return null;
-    if (acctIdFromAuth(auth) !== S.master) return null;
+    if (who !== S.master) return null;
     const req = parseJson(reqBody, null);
     if (!req || typeof req !== 'object') return null;
     if ((action === 'close' || action === 'reduce') && (req.orderType || 'market') !== 'market') return null;
@@ -3725,9 +3733,9 @@
   const KIND_OF = { 'stop-loss': 'stop', 'take-profit': 'target' };
 
   // Returns a `pending` descriptor if it fired follower opens for a master OPEN; otherwise null.
-  function maybeFastOpen(url, reqBody, auth, via = null) {
+  function maybeFastOpen(url, reqBody, who, via = null) {
     if (!S.armed || !S.fast || S.flattening || S.paused || orderAction(url) !== 'open') return null;
-    if (acctIdFromAuth(auth) !== S.master) return null;
+    if (who !== S.master) return null;
     const req = parseJson(reqBody, null);
     if (!req) return null;
     checkShape('open', req);
@@ -6384,7 +6392,6 @@
     '/v3/positions/cancel-order',
     'stop-loss',
     'take-profit',
-    '/v3/auth/account-token',
     '/v3/positions/opened-orders',
     '/v3/executions',
     '/v3/user-state',
@@ -6399,6 +6406,10 @@
     'quantity',
     'leverage',
   ];
+  // How Vest's page names the account on its orders, which is how the master's are told apart: one of them is enough
+  // (the per-account token until Vest's build of 2026-12-22, the header since). The copier's own orders still use the
+  // token: the 'token' check below asks Vest for one. Written out (not ACCT_HEADER): the watch reads this list.
+  const ACCOUNT_MARKS = ['/v3/auth/account-token', 'X-Vest-Account-ID'];
   const FEED_TERMS = ['account_state', 'capital_account', 'final_balance', 'balance_version']; // Vest's private socket
   const CLAIM_TERMS = ['/v3/capital/withdraw'];
   // Vest's order card, where the order panel sits (the copier's watch reads this list too, from each release): gone,
@@ -6420,7 +6431,9 @@
     'chart.removeEntity',
   ];
   // A whole term: "/v3/positions/open" must not be satisfied by "/v3/positions/opened".
-  const hasTerm = (code, term) => new RegExp(term.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&') + '(?![\\w-])').test(code);
+  // `flags` 'i' for a header name (HTTP doesn't care about its case, so Vest may write it either way).
+  const hasTerm = (code, term, flags = '') =>
+    new RegExp(term.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&') + '(?![\\w-])', flags).test(code);
   // [key, name, tier]: a failed 'must' keeps copying off; an 'extra' only warns.
   const SITE_CHECKS = [
     ['accounts', 'Accounts and balances', 'must'],
@@ -6641,9 +6654,10 @@
         const code = await codeP;
         if (!code) return ['fail', "Couldn't read Vest's code"];
         const lost = SCAN_TERMS.filter((t) => !hasTerm(code, t));
+        if (!ACCOUNT_MARKS.some((t) => hasTerm(code, t, 'i'))) lost.push(ACCOUNT_MARKS.join(' or '));
         return lost.length
           ? ['fail', 'No longer found: ' + lost.join(', ')]
-          : ['pass', `All ${SCAN_TERMS.length} order endpoints and fields present`];
+          : ['pass', `All ${SCAN_TERMS.length + 1} order endpoints and fields present`];
       });
     })();
 
